@@ -26,12 +26,14 @@
   </div>
 
   <div id="hud-left">
-    <div class="kicker">TRAIL MINIATURE · 徒步纪行</div>
+    <div class="kicker"><i class="ny-lantern" aria-hidden="true"></i>新春特辑 · TRAIL MEMORY</div>
     <h1 id="mapTitle">示例徒步纪行</h1>
+    <div class="subtitle" id="mapSub"></div>
     <div class="metrics">
-      <div class="metric"><div class="k">距离</div><div class="v" id="mDist">—</div></div>
-      <div class="metric"><div class="k">用时</div><div class="v" id="mTime">—</div></div>
-      <div class="metric"><div class="k">爬升</div><div class="v" id="mGain">—</div></div>
+      <div class="metric"><div class="v" id="mDist">—</div><div class="k">距离</div></div>
+      <div class="metric"><div class="v" id="mTime">—</div><div class="k">用时</div></div>
+      <div class="metric"><div class="v" id="mGain">—</div><div class="k">累计爬升</div></div>
+      <div class="metric"><div class="v" id="mMax">—</div><div class="k">最高海拔</div></div>
     </div>
     <div class="disclaimer" id="terrainNote">地形依据公开高程数值与腾讯地图官方底图重建，非测绘地图</div>
   </div>
@@ -55,8 +57,8 @@
     </div>
     <div class="toolrow" id="ratioRow">
       <button class="pill ghost ratio-btn" data-ratio="full">自适应</button>
-      <button class="pill ghost ratio-btn active" data-ratio="vertical">竖版 9:16</button>
-      <button class="pill ghost ratio-btn" data-ratio="wide">宽屏 16:9</button>
+      <button class="pill ghost ratio-btn" data-ratio="vertical">竖版 9:16</button>
+      <button class="pill ghost ratio-btn active" data-ratio="wide">宽屏 16:9</button>
     </div>
   </div>
 
@@ -65,10 +67,10 @@
       <button class="pill ghost" id="chipPlace">地名</button>
       <button class="pill ghost" id="chipPace">统计</button>
     </div>
-    <div id="weather-panel">
-      <div class="wp-title">天气实况 <span id="wpSource">读取中</span></div>
-      <div id="wpBody"></div>
-    </div>
+  </div>
+  <div id="weather-panel">
+    <div class="wp-title">天气实况 <span id="wpSource">读取中</span></div>
+    <div id="wpBody"></div>
   </div>
 
   <div id="pace-panel" class="collapsed">
@@ -91,7 +93,10 @@
   <div id="hud-bottom">
     <div class="timeline">
       <button id="playBtn">⏸</button>
-      <input type="range" id="scrub" min="0" max="1000" value="0">
+      <div class="scrub-wrap">
+        <div class="pace-strip" id="paceStrip"></div>
+        <input type="range" id="scrub" min="0" max="1000" value="0">
+      </div>
       <div id="timeLabel">00:00 / 00:00</div>
     </div>
     <div class="gallery-head">
@@ -104,7 +109,7 @@
 
   <div id="portraitBox">
     <div class="pb-tag" id="portraitTag">人物特写</div>
-    <div class="pb-cap" id="portraitCap">紫冲锋衣 · 黑毛线帽 · 灰黑背包 · 红保温杯</div>
+    <div class="pb-cap" id="portraitCap">一家四口 · 紫冲锋衣 · 红裙 · 鸭舌帽 · 牛仔裤</div>
   </div>
 
   <svg id="linkSvg"></svg>

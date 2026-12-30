@@ -132,14 +132,14 @@ function analyzeTrack(raw) {
 
 // ---------- 场景 ----------
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x101b17);
-scene.fog = new THREE.FogExp2(0x101b17, 0.011);
-// VW/VH = 当前画幅（取景框）的实际尺寸；竖版 9:16 时画面只有中间一条，四周是深色底
+scene.background = null;
+scene.fog = new THREE.FogExp2(0xf1eadc, 0.0035);
+// VW/VH = 当前画幅（取景框）的实际尺寸；透明画布透出浅暖渐变背景
 let VW = innerWidth, VH = innerHeight;
-let RATIO = 'vertical';
+let RATIO = 'wide';
 const camera = new THREE.PerspectiveCamera(44, VW / VH, 0.1, 300);
-camera.position.set(0, 16, 21);
-const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+camera.position.set(0, 18, 23);
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
 renderer.setSize(VW, VH);
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.shadowMap.enabled = true;
@@ -153,10 +153,10 @@ controls.maxPolarAngle = Math.PI * 0.44;
 // 最小距离必须大于沙盘半径，滚轮再放大也不会钻进地形和方块里
 controls.minDistance = 12;
 controls.maxDistance = 55;
-controls.target.set(0, 0.4, 0);
+controls.target.set(0, 1.0, 0);
 
 // ---------- 画幅取景：竖版 9:16 / 宽屏 16:9 / 自适应 ----------
-function camScale() { return VW / VH < 0.9 ? 1.7 : 1.0; }
+function camScale() { return VW / VH < 0.9 ? 1.32 : 1.0; }
 function applyLayout() {
   const app = document.getElementById('app');
   app.classList.remove('ratio-vertical', 'ratio-wide');
@@ -174,6 +174,12 @@ function applyLayout() {
     // 竖版与宽屏都默认收起侧栏：中间留给徒步路线，需要时再展开
     if (el && RATIO !== 'full') el.classList.add('collapsed');
     if (el) el.classList.remove('ratio-show');
+  }
+  // 竖版与横版都按参考横版布局：默认展开右侧「步速分段」磨砂卡，沙盘放大居中
+  if (RATIO === 'vertical' || RATIO === 'wide') {
+    const pp = document.getElementById('pace-panel');
+    pp.classList.remove('collapsed');
+    pp.classList.add('ratio-show');
   }
   if (RATIO === 'full') {
     document.getElementById('hud-right').classList.remove('tools-open');
@@ -209,9 +215,9 @@ function setRatio(r) {
   else if (state.view !== 'real') setView(state.view);
 }
 
-scene.add(new THREE.HemisphereLight(0xd4e6d8, 0x2c2a1f, 0.62));
-const sun = new THREE.DirectionalLight(0xffe4bc, 1.08);
-sun.position.set(14, 24, 10);
+scene.add(new THREE.HemisphereLight(0xd4e6d8, 0x2c2a1f, 0.42));
+const sun = new THREE.DirectionalLight(0xffe4bc, 1.30);
+sun.position.set(16, 17, 9);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.camera.left = -16; sun.shadow.camera.right = 16;
@@ -324,8 +330,8 @@ function buildHeightGrid() {
     if (h < mn) mn = h; if (h > mx) mx = h;
   }
   const span = Math.max(0.1, mx - mn);
-  // 归一化到 0.2 ~ 4.2，形成明显山脊与山谷
-  for (let k = 0; k < heightGrid.length; k++) heightGrid[k] = 0.2 + (heightGrid[k] - mn) / span * 4.0;
+  // 归一化到 0.2 ~ 6.2：垂直夸张 1.5 倍，山脊更高、沟谷更深，地貌起伏一眼可辨
+  for (let k = 0; k < heightGrid.length; k++) heightGrid[k] = 0.2 + (heightGrid[k] - mn) / span * 6.0;
 }
 function hAt(x, z) {
   const u = Math.max(0, Math.min(GRID - 0.001, (x / SIZE + 0.5) * GRID));
@@ -358,10 +364,11 @@ function makeTerrainMesh() {
     const k = j * w + i;
     pos[k * 3] = x; pos[k * 3 + 1] = y; pos[k * 3 + 2] = z;
     const sl = slopeAt(x, z), sd = streamDist(x, z);
-    const t = Math.max(0, Math.min(1, (y - 0.35) / 2.7));
+    const H = y / 1.5;   // 还原到归一化海拔基准，色带不随垂直夸张错位
+    const t = Math.max(0, Math.min(1, (H - 0.35) / 2.7));
     tmp.copy(cLow).lerp(cGrass, Math.min(1, t * 1.6));
     if (t > 0.55) tmp.lerp(cHigh, (t - 0.55) / 0.45 * 0.85);
-    if (sl > 0.55) tmp.lerp(cRock, Math.min(0.8, (sl - 0.55) * 0.9));
+    if (sl > 0.72) tmp.lerp(cRock, Math.min(0.82, (sl - 0.72) * 0.95));
     if (sd < 1.5) tmp.lerp(cBank, Math.max(0, 1 - sd / 1.5) * 0.55);
     // 高频草甸斑块 / 土色碎斑，远景纹理更细
     const patch = Math.sin(x * 3.11 + z * 2.37) * Math.cos(x * 2.63 - z * 3.71);
@@ -371,8 +378,8 @@ function makeTerrainMesh() {
     if (patch2 > 0.72) tmp.lerp(cMoss, 0.13);
     if (patch2 < -0.78) tmp.lerp(cSoil, 0.14);
     // 高海拔草甸 / 残霜色带
-    if (y > 3.30) tmp.lerp(cAlpine, Math.min(0.7, (y - 3.30) * 0.75));
-    if (y > 3.85 && patch2 > 0.1) tmp.lerp(cFrost, Math.min(0.45, (y - 3.85) * 0.9));
+    if (H > 3.30) tmp.lerp(cAlpine, Math.min(0.7, (H - 3.30) * 0.75));
+    if (H > 3.85 && patch2 > 0.1) tmp.lerp(cFrost, Math.min(0.45, (H - 3.85) * 0.9));
     // 茶园条纹区（更密更细的梯田条带）
     if (x > 2.5 && x < 8.2 && z < -2.0 && z > -8.0) {
       const stripe = Math.sin(z * 5.2 + x * 0.6) > 0 ? cTea : cTea2;
@@ -382,8 +389,8 @@ function makeTerrainMesh() {
     if (x < -2.2 && x > -8.6 && z > 1.4 && z < 4.0) {
       tmp.lerp(Math.sin(x * 4.1 + z * 1.2) > 0 ? cField : cField2, 0.52);
     }
-    // 等高线色阶：每 0.26 高度一档，形成微缩沙盘更密的分层感
-    const band = Math.floor(y / 0.26);
+    // 等高线色阶：每 0.26 归一化高度一档，形成微缩沙盘更密的分层感
+    const band = Math.floor(H / 0.26);
     const bandShade = (band % 2) ? 1.035 : 0.977;
     const grain = (0.94 + 0.10 * Math.sin(x * 11.3 + z * 7.7)
                   + 0.035 * Math.sin(x * 27.1 + z * 19.3) * Math.cos(x * 13.7 - z * 23.9)
@@ -442,7 +449,7 @@ function makeContours() {
     const t = (lv - ay) / (by - ay || 1e-6);
     return [ax + (bx - ax) * t, lv + 0.014, az + (bz - az) * t];
   };
-  for (let lv = 0.26; lv < 4.35; lv += 0.22) {
+  for (let lv = 0.36; lv < 6.30; lv += 0.33) {
     for (let j = 0; j < GRID; j++) for (let i = 0; i < GRID; i++) {
       const x = (i / GRID - 0.5) * SIZE, z = (j / GRID - 0.5) * SIZE;
       const a = heightGrid[j * w + i], b = heightGrid[j * w + i + 1];
@@ -460,7 +467,7 @@ function makeContours() {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(lines, 3));
   const mesh = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({
-    color: 0xd8c795, transparent: true, opacity: 0.13, depthWrite: false
+    color: 0xd8c795, transparent: true, opacity: 0.18, depthWrite: false
   }));
   world.add(mesh);
 }
@@ -715,13 +722,9 @@ function makeVillage() {
       const win = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.13, 0.02), woodMat);
       win.position.set(wx, 0.40, 0.37); g.add(win);
     }
-    // 院坝 + 低矮院墙（方块模块）
+    // 院坝（不再排白色院墙，避免远景看成多余的三排长条）
     const yard = new THREE.Mesh(new THREE.BoxGeometry(1.35, 0.05, 0.42), yardMat);
     yard.position.set(0, 0.025, 0.62); yard.receiveShadow = true; g.add(yard);
-    for (let c2 = -3; c2 <= 3; c2++) {
-      const f = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.20, 0.10), wallMat);
-      f.position.set(c2 * 0.20, 0.12, 0.84); g.add(f);
-    }
     world.add(g);
   }
   // 村口两棵像素树 + 一根路灯杆
@@ -744,7 +747,7 @@ function makeVillage() {
   lamp.position.set(-4.1, hAt(-4.1, 6.0) + 0.95, 6.0); world.add(lamp);
 }
 
-// ---------- 远景微缩地标：塔架 / 亭子 / 经幡 / 电杆 / 里程碑 / 跌水 / 底座刻度 / 远山剪影 ----------
+// ---------- 远景微缩地标：塔架 / 亭子 / 经幡 / 电杆 / 里程碑 / 跌水 / 底座刻度 ----------
 // 全部合并成一个 InstancedMesh，模块再多也只占一次绘制
 function makeLandmarks() {
   const items = [];
@@ -803,15 +806,6 @@ function makeLandmarks() {
   }
   A(tx, ty + 1.48, tz, 0.035, 0.42, 0.035, C.steelHi);
   A(tx, ty + 1.72, tz, 0.10, 0.09, 0.10, C.red);
-  // 观景亭：四柱 + 台基 + 双层坡顶瓦块
-  const vx = peak.x - 2.35, vz = peak.z + 1.30, vy = hAt(vx, vz);
-  A(vx, vy + 0.05, vz, 1.15, 0.10, 1.15, C.stone);
-  for (const [ox, oz] of [[-0.42, -0.42], [0.42, -0.42], [-0.42, 0.42], [0.42, 0.42]])
-    A(vx + ox, vy + 0.34, vz + oz, 0.075, 0.55, 0.075, C.wood);
-  for (let r = 0; r < 3; r++) for (let c2 = -2; c2 <= 2; c2++)
-    A(vx + c2 * 0.22, vy + 0.68 + r * 0.075, vz - 0.44 + r * 0.44,
-      0.23, 0.055, 0.45, (r + c2) % 2 ? C.roof : C.steel);
-  A(vx, vy + 0.86, vz, 0.10, 0.14, 0.10, C.gold);
   // 山顶经幡：一排杆 + 彩色小旗
   for (let k = 0; k < 7; k++) {
     const fx = peak.x - 0.9 + k * 0.30, fz = peak.z + 0.30 + 0.12 * Math.sin(k * 1.3);
@@ -853,29 +847,6 @@ function makeLandmarks() {
     for (let s = -2; s <= 2; s++) A(cx + s * 0.18, y + 0.21, z + 0.24,
       0.14, 0.05, 0.10, s % 2 ? C.white : '#cfe0dc');
   }
-  // 村落细节：柴垛、水塔、晾衣杆、院门柱、菜地垄
-  for (const [hx, hz] of [[-6.6, 5.6], [-5.3, 6.4], [5.6, 5.2]]) {
-    const hy = hAt(hx + 0.75, hz + 0.35);
-    for (let r = 0; r < 3; r++) for (let c2 = 0; c2 < 4; c2++)
-      A(hx + 0.55 + c2 * 0.13, hy + 0.07 + r * 0.10, hz + 0.35,
-        0.12, 0.09, 0.30, r % 2 ? C.straw : C.wood);
-  }
-  const wtX = -7.9, wtZ = 6.9, wtY = hAt(wtX, wtZ);
-  for (const [ox, oz] of [[-0.16, -0.16], [0.16, -0.16], [-0.16, 0.16], [0.16, 0.16]])
-    A(wtX + ox, wtY + 0.30, wtZ + oz, 0.06, 0.60, 0.06, C.steel);
-  A(wtX, wtY + 0.65, wtZ, 0.48, 0.24, 0.48, C.steelHi);
-  for (let c2 = -2; c2 <= 2; c2++)
-    A(-4.9 + c2 * 0.34, hAt(-4.9, 7.0) + 0.42, 7.0, 0.035, 0.84, 0.035, C.wood);
-  A(-4.9, hAt(-4.9, 7.0) + 0.84, 7.0, 1.50, 0.035, 0.035, C.wood);
-  for (const [gx, gz] of [[-6.6, 6.0], [5.6, 5.8]]) {
-    const gy = hAt(gx, gz);
-    for (const s of [-0.42, 0.42]) A(gx + s, gy + 0.20, gz, 0.12, 0.40, 0.12, C.stone);
-    A(gx, gy + 0.42, gz, 1.00, 0.07, 0.10, C.wood);
-  }
-  for (let r = 0; r < 6; r++) for (let c2 = 0; c2 < 12; c2++) {
-    const fx = -8.4 + c2 * 0.42, fz = 1.7 + r * 0.36;
-    A(fx, hAt(fx, fz) + 0.05, fz, 0.32, 0.07, 0.24, (r + c2) % 2 ? '#7d8c50' : '#6d7c46');
-  }
   // 底座刻度与指南针（微缩沙盘的仪器感）
   const baseY = -1.34;
   for (let k = 0; k <= 20; k++) {
@@ -892,18 +863,6 @@ function makeLandmarks() {
   A(cx0, baseY + 0.018, cz0 + 0.20, 0.10, 0.02, 0.30, C.white);
   A(cx0 - 0.20, baseY + 0.018, cz0, 0.30, 0.02, 0.10, C.gold);
   A(cx0 + 0.20, baseY + 0.018, cz0, 0.30, 0.02, 0.10, C.gold);
-  // 沙盘之外的远山剪影：三层像素山，增加纵深但不挡主体
-  for (let layer = 0; layer < 3; layer++) {
-    const zz = -11.4 - layer * 1.5, col = [C.hill1, C.hill2, C.hill3][layer];
-    const amp = 0.9 - layer * 0.16;
-    for (let i = -16; i <= 16; i++) {
-      const x = i * 0.72;
-      const hgt = 0.30 + amp * (0.45 + 0.55 * Math.abs(Math.sin(i * 0.43 + layer * 1.1)));
-      const levels = Math.round(hgt * 5);
-      for (let l = 0; l < levels; l++)
-        A(x, -0.35 + l * 0.30, zz, 0.70, 0.30, 0.30, col);
-    }
-  }
   // 一次性合并成单个 InstancedMesh
   const geo = new THREE.BoxGeometry(1, 1, 1);
   const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.94 });
@@ -1248,8 +1207,7 @@ function makeAvatar() {
     box(0.055 * ms, 0.045 * ms, 0.035, M.mist, mx, my, 0, mist);
   mist.visible = false;
 
-  // 固定姿态：朝哪面走就这一个姿势，不摆臂、不迈腿、不坐下、不举杯，
-  // 幅度和刷新都降到最低，特写里人物外观一直清晰。
+  // 初始姿态，动画循环按真实位移驱动摆臂迈腿与上下起伏
   armL.rotation.x = 0.08;
   armR.rotation.x = -0.08;
   legL.rotation.x = -0.06;
@@ -1257,8 +1215,134 @@ function makeAvatar() {
   body.position.y = 0;
   eyeL.scale.y = 1; eyeR.scale.y = 1;
 
-  g.userData = { body, head, armL, armR, legL, legR, eyeL, eyeR, cup, mist };
+  // 老婆与两个孩子：按 DSC_7801 真实穿着做成同款体素小人，前后排拉开距离一起走
+  const family = makeFamily();
+  family.forEach(m => g.add(m.root));
+  g.userData = { body, head, armL, armR, legL, legR, eyeL, eyeR, cup, mist, family };
   return g;
+}
+
+// ---------- 一家四口：老婆 + 女儿(12) + 儿子(9)，紫色小人本体不变 ----------
+const _famVOX = 0.028;
+const _famCube = new THREE.BoxGeometry(_famVOX * 0.94, _famVOX * 0.94, _famVOX * 0.94);
+const _famMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 });
+const _famDummy = new THREE.Object3D();
+function fBox(parent, w, h, d, color, x, y, z) {
+  const nx = Math.max(1, Math.round(w / _famVOX)), ny = Math.max(1, Math.round(h / _famVOX)), nz = Math.max(1, Math.round(d / _famVOX));
+  const im = new THREE.InstancedMesh(_famCube, _famMat, nx * ny * nz);
+  const base = new THREE.Color(color);
+  let k = 0;
+  for (let a = 0; a < nx; a++) for (let b = 0; b < ny; b++) for (let c = 0; c < nz; c++) {
+    _famDummy.position.set(x + (a + 0.5) * (w / nx) - w / 2,
+                           y + (b + 0.5) * (h / ny) - h / 2,
+                           z + (c + 0.5) * (d / nz) - d / 2);
+    _famDummy.rotation.set(0, 0, 0); _famDummy.scale.set(1, 1, 1);
+    _famDummy.updateMatrix(); im.setMatrixAt(k, _famDummy.matrix);
+    const top = b === ny - 1 ? 1.14 : 1;
+    const face = c === nz - 1 ? 1.04 : (c === 0 ? 0.88 : 1);
+    im.setColorAt(k, base.clone().multiplyScalar(Math.min(1.38, top * face * (0.95 + 0.08 * ((a * 7 + b * 11 + c * 17) % 5) / 4))));
+    k++;
+  }
+  im.instanceMatrix.needsUpdate = true;
+  if (im.instanceColor) im.instanceColor.needsUpdate = true;
+  im.castShadow = true;
+  parent.add(im); return im;
+}
+function makeFamily() {
+  const skin = 0xd9ad86, hair = 0x2d1e16, dark = 0x1b1c20;
+  const eyeWhite = 0xf6f1e8, pupil = 0x1a1b20, blush = 0xe29a8c, nose = 0xc4926d, lip = 0xa94b4d;
+  const red = 0xcf2b2f, gold = 0xe9bd5b;
+  const out = [];
+  function person(x, z, scale, phaseOff) {
+    const root = new THREE.Group(); root.position.set(x, 0, z); root.scale.setScalar(scale);
+    const body = new THREE.Group(); root.add(body);
+    const armL = new THREE.Group(); armL.position.set(-0.165, 0.55, 0); body.add(armL);
+    const armR = new THREE.Group(); armR.position.set(0.165, 0.55, 0); body.add(armR);
+    const legL = new THREE.Group(); legL.position.set(-0.072, 0.29, 0); body.add(legL);
+    const legR = new THREE.Group(); legR.position.set(0.072, 0.29, 0); body.add(legR);
+    out.push({ root, body, armL, armR, legL, legR, phaseOff });
+    return { body, armL, armR, legL, legR };
+  }
+  // 完整五官（眉、眼白、黑瞳、鼻、嘴、腮红），保证三个新加的小人特写里有表情
+  function face(body, ey, ez, dx, w, browColor, smile) {
+    for (const s of [-1, 1]) {
+      fBox(body, w + 0.014, 0.040, 0.012, eyeWhite, s * dx, ey, ez - 0.004);
+      fBox(body, w, 0.032, 0.016, pupil, s * dx, ey, ez + 0.006);
+      fBox(body, w + 0.010, 0.012, 0.014, browColor, s * dx, ey + 0.038, ez + 0.002);
+      fBox(body, 0.030, 0.018, 0.012, blush, s * (dx + 0.026), ey - 0.035, ez);
+    }
+    fBox(body, 0.026, 0.024, 0.018, nose, 0, ey - 0.030, ez + 0.006);
+    fBox(body, smile ? 0.054 : 0.046, 0.014, 0.016, lip, 0, ey - 0.068, ez + 0.002);
+    if (smile) for (const s of [-1, 1]) fBox(body, 0.016, 0.012, 0.014, lip, s * 0.030, ey - 0.060, ez + 0.002);
+  }
+  function scarf(body, y, w) {
+    fBox(body, w, 0.045, 0.18, red, 0, y, 0.01);
+    fBox(body, w * 0.32, 0.024, 0.19, gold, 0, y - 0.024, 0.012);
+    fBox(body, 0.048, 0.15, 0.045, red, 0.065, y - 0.09, 0.095);
+    fBox(body, 0.048, 0.022, 0.048, gold, 0.065, y - 0.165, 0.095);
+  }
+
+  // 老婆：黑短袖 + 红色长裙 + 棕色长发 + 墨镜 + 米色斜挎包（前后排第二排左侧）
+  const wf = person(-0.68, -0.48, 0.90, 0.9);
+  fBox(wf.body, 0.28, 0.30, 0.18, dark, 0, 0.47, 0);
+  fBox(wf.body, 0.29, 0.045, 0.19, 0x303238, 0, 0.61, 0);
+  fBox(wf.body, 0.26, 0.14, 0.18, 0xd93e4f, 0, 0.28, 0);
+  fBox(wf.body, 0.34, 0.22, 0.24, 0xd93e4f, 0, 0.12, 0);
+  fBox(wf.body, 0.23, 0.23, 0.21, skin, 0, 0.79, 0);
+  fBox(wf.body, 0.27, 0.085, 0.25, hair, 0, 0.91, -0.01);
+  fBox(wf.body, 0.27, 0.27, 0.10, hair, 0, 0.77, -0.11);
+  fBox(wf.body, 0.055, 0.26, 0.12, hair, -0.135, 0.75, -0.02);
+  fBox(wf.body, 0.055, 0.26, 0.12, hair, 0.135, 0.75, -0.02);
+  face(wf.body, 0.796, 0.108, 0.055, 0.030, hair, true);
+  // 墨镜架在眼睛上方一点，镜片内透出眼神，五官不被完全挡住
+  fBox(wf.body, 0.235, 0.038, 0.022, 0x101114, 0, 0.832, 0.114);
+  fBox(wf.body, 0.050, 0.020, 0.014, 0x59626b, -0.055, 0.832, 0.125);
+  fBox(wf.body, 0.050, 0.020, 0.014, 0x59626b, 0.055, 0.832, 0.125);
+  fBox(wf.body, 0.032, 0.30, 0.025, 0xe2b34d, -0.06, 0.49, 0.10);
+  fBox(wf.body, 0.15, 0.13, 0.08, 0xd8c49a, 0.16, 0.33, 0.05);
+  scarf(wf.body, 0.655, 0.25);
+  fBox(wf.armL, 0.09, 0.085, 0.11, dark, -0.020, 0, 0);
+  fBox(wf.armR, 0.09, 0.085, 0.11, dark, 0.020, 0, 0);
+  fBox(wf.armL, 0.075, 0.19, 0.085, skin, -0.020, -0.14, 0);
+  fBox(wf.armR, 0.075, 0.19, 0.085, skin, 0.020, -0.14, 0);
+  fBox(wf.legL, 0.12, 0.06, 0.16, 0xa88a68, 0, -0.09, 0.02);
+  fBox(wf.legR, 0.12, 0.06, 0.16, 0xa88a68, 0, -0.09, 0.02);
+
+  // 老大（女儿 12 岁）：橙红鸭舌帽 + 黑灰拼色长袖(胸前白 8) + 灰紫紧身裤 + 白鞋（第二排右侧）
+  const dt = person(0.92, -0.48, 0.88, 2.1);
+  fBox(dt.body, 0.25, 0.27, 0.17, 0x24262b, 0, 0.44, 0);
+  fBox(dt.body, 0.27, 0.12, 0.18, 0x5b6068, 0, 0.52, 0);
+  fBox(dt.body, 0.055, 0.055, 0.014, 0xf2efe8, -0.03, 0.44, 0.092);
+  fBox(dt.body, 0.055, 0.055, 0.014, 0xf2efe8, 0.03, 0.44, 0.092);
+  fBox(dt.body, 0.23, 0.22, 0.21, skin, 0, 0.73, 0);
+  fBox(dt.body, 0.26, 0.08, 0.24, 0xc85a2b, 0, 0.85, 0);
+  fBox(dt.body, 0.24, 0.025, 0.09, 0xb84e24, 0, 0.82, 0.14);
+  face(dt.body, 0.745, 0.108, 0.052, 0.030, hair, true);
+  fBox(dt.body, 0.032, 0.25, 0.022, 0xddc8a0, -0.05, 0.46, 0.095);
+  fBox(dt.body, 0.12, 0.11, 0.07, 0xd4d0c4, 0.16, 0.30, 0.04);
+  scarf(dt.body, 0.585, 0.22);
+  fBox(dt.armL, 0.08, 0.26, 0.09, 0x3c4048, 0, -0.14, 0);
+  fBox(dt.armR, 0.08, 0.26, 0.09, 0x3c4048, 0, -0.14, 0);
+  fBox(dt.legL, 0.10, 0.27, 0.10, 0x6e6b7d, 0, -0.14, 0);
+  fBox(dt.legR, 0.10, 0.27, 0.10, 0x6e6b7d, 0, -0.14, 0);
+  fBox(dt.legL, 0.11, 0.06, 0.15, 0xeeeae2, 0, -0.26, 0.02);
+  fBox(dt.legR, 0.11, 0.06, 0.15, 0xeeeae2, 0, -0.26, 0.02);
+
+  // 老二（儿子 9 岁）：深灰长袖(绿色小标) + 蓝牛仔裤 + 深色鞋 + 黑短发（第三排居中）
+  const sn = person(-0.24, -1.14, 0.80, 3.6);
+  fBox(sn.body, 0.23, 0.26, 0.16, 0x3a3e44, 0, 0.42, 0);
+  fBox(sn.body, 0.05, 0.05, 0.014, 0x63a86a, -0.04, 0.46, 0.088);
+  fBox(sn.body, 0.22, 0.21, 0.20, skin, 0, 0.70, 0);
+  fBox(sn.body, 0.24, 0.075, 0.22, 0x1a1a1c, 0, 0.81, 0);
+  face(sn.body, 0.715, 0.104, 0.048, 0.028, 0x1a1a1c, true);
+  scarf(sn.body, 0.555, 0.20);
+  fBox(sn.armL, 0.075, 0.24, 0.085, 0x3a3e44, 0, -0.13, 0);
+  fBox(sn.armR, 0.075, 0.24, 0.085, 0x3a3e44, 0, -0.13, 0);
+  fBox(sn.legL, 0.10, 0.26, 0.10, 0x4a6f9c, 0, -0.14, 0);
+  fBox(sn.legR, 0.10, 0.26, 0.10, 0x4a6f9c, 0, -0.14, 0);
+  fBox(sn.legL, 0.11, 0.06, 0.15, 0x3a342c, 0, -0.26, 0.02);
+  fBox(sn.legR, 0.11, 0.06, 0.15, 0x3a342c, 0, -0.26, 0.02);
+  return out;
 }
 
 // ---------- 近景像素背景：跟着小人走的一小片方块地景 ----------
@@ -1315,8 +1399,8 @@ function makeNearScenery() {
   function props(kind) {
     const list = [];
     const P = (x, y, z, sx, sy, sz, c, ry) => {
-      // 人物脚下周围留空：转身、镜头拉近时方块不会插进身体
-      if ((sy > 0.5 || sx > 1.2 || sz > 1.2) && Math.abs(x) < 0.46 && Math.abs(z) < 0.46) return;
+      // 一家四口前后排所占范围留空：转身、镜头拉近时方块不会插进身体
+      if ((sy > 0.5 || sx > 1.2 || sz > 1.2) && Math.abs(x) < 0.66 && z > -1.10 && z < 0.40) return;
       // 相机在人物前方偏左（局部 x 负、z 正），那条通道里不放高物件
       if (sy > 1.2 && x < -0.9 && z > 0.2) return;
       list.push({ x, y, z, sx, sy, sz, c, ry: ry || 0 });
@@ -1876,12 +1960,13 @@ function applyWeatherAt(w) {
   if (!windField) return;
   const c = Math.max(0, Math.min(1, w.cloud / 100)), snow = Weather.isSnow(w.code), rain = Weather.isRain(w.code);
   // 光照、雾、背景随云量与降水变化
-  sun.intensity = 1.08 * (1 - 0.52 * c) * (snow ? 0.85 : 1);
+  sun.intensity = 1.30 * (1 - 0.52 * c) * (snow ? 0.85 : 1);
   sun.color.setHex(c > 0.6 ? 0xd8e0e6 : 0xffe4bc);
   fill.intensity = 0.35 + 0.25 * c;
-  scene.fog.density = 0.011 + 0.020 * c + (rain || snow ? 0.010 : 0);
-  scene.fog.color.setHex(c > 0.6 ? 0x1b242a : 0x101b17);
-  scene.background.setHex(c > 0.6 ? 0x1b242a : 0x101b17);
+  scene.fog.density = 0.0035 + 0.006 * c + (rain || snow ? 0.004 : 0);
+  scene.fog.color.setHex(c > 0.6 ? 0xdfe4e2 : 0xf1eadc);
+  const bgEl = document.getElementById('scene');
+  if (bgEl) bgEl.dataset.weather = c > 0.6 ? 'overcast' : 'clear';
   // 风线方向 / 速度 / 明暗
   windField.w = windVec(w.dir);
   windField.speed = 0.30 + w.wind / 3.6 * 0.075;
@@ -2017,9 +2102,29 @@ function updateStatsUI() {
   document.getElementById('mDist').innerHTML = `${(DATA.total/1000).toFixed(2)}<small>km</small>`;
   document.getElementById('mTime').innerHTML = `${fmtDur(DATA.duration).replace(/:(\d\d)$/, ':$1')}`;
   document.getElementById('mGain').innerHTML = `${Math.round(DATA.up)}<small>m</small>`;
+  const mMax = document.getElementById('mMax');
+  if (mMax) mMax.innerHTML = `${Math.round(DATA.maxEle)}<small>m</small>`;
+  const sub = document.getElementById('mapSub');
+  if (sub) {
+    const d = (typeof DEFAULT_WEATHER !== 'undefined' && DEFAULT_WEATHER.date) ? DEFAULT_WEATHER.date + ' · ' : '';
+    sub.textContent = `${d}${(DATA.total/1000).toFixed(1)} km · ${fmtDur(DATA.duration)} · 累计爬升 ${Math.round(DATA.up)} m`;
+  }
+  const strip = document.getElementById('paceStrip');
+  if (strip) {
+    const segs = []; let cur = DATA.bands[0], start = 0;
+    for (let i = 1; i <= DATA.bands.length; i++) {
+      if (i === DATA.bands.length || DATA.bands[i] !== cur) {
+        const a = (start / DATA.bands.length * 100).toFixed(2);
+        const b = (i / DATA.bands.length * 100).toFixed(2);
+        segs.push(`${DATA.bandColors[cur]} ${a}% ${b}%`);
+        cur = DATA.bands[i]; start = i;
+      }
+    }
+    strip.style.background = `linear-gradient(90deg, ${segs.join(', ')})`;
+  }
   const rows = document.getElementById('bandRows');
   rows.innerHTML = DATA.bandNames.map((nm, i) =>
-    `<div class="band-row"><span class="band-dot" style="background:${DATA.bandColors[i]}"></span><span class="band-name">${nm}</span><span class="band-val">${fmtDur(DATA.bandTime[i])}</span></div>`).join('');
+    `<div class="band-row${i === 2 ? ' hi' : ''}"><span class="band-dot" style="background:${DATA.bandColors[i]}"></span><span class="band-name">${nm}</span><span class="band-val">${fmtDur(DATA.bandTime[i])}</span></div>`).join('');
   const sr = document.getElementById('stopRows');
   sr.innerHTML = DATA.stops.slice(0, 3).map((s, i) =>
     `<div class="stop-row" data-i="${i}"><span>停留 ${i+1} · ${Math.round(DATA.dist[s.idx]/1000*100)/100}km 处</span><b>${fmtDur(s.dur)}</b></div>`).join('');
@@ -2104,9 +2209,9 @@ function loadDefaultTrack() {
 // animate() 与拖时间轴都走这一套，避免跳进度时镜头瞬间贴脸穿模
 function followCamTarget(px, py, pz, dir, out, lookOut) {
   const side = new THREE.Vector3(-dir.z, 0, dir.x);
-  out.set(px + dir.x * 1.75 + side.x * 2.4, py + 1.90, pz + dir.z * 1.75 + side.z * 2.4);
-  out.y = Math.max(out.y, hAt(out.x, out.z) + 1.15);
-  lookOut.set(px, py + 0.60, pz);
+  out.set(px + dir.x * 2.30 + side.x * 3.10, py + 2.35, pz + dir.z * 2.30 + side.z * 3.10);
+  out.y = Math.max(out.y, hAt(out.x, out.z) + 1.35);
+  lookOut.set(px - dir.x * 0.35, py + 0.45, pz - dir.z * 0.35);
   for (const t of [0.35, 0.65]) {
     const mx = out.x + (lookOut.x - out.x) * t, mz = out.z + (lookOut.z - out.z) * t;
     const eyeY = out.y + (lookOut.y - out.y) * t;
@@ -2137,12 +2242,15 @@ function setView(v) {
   hidePlaceTip();
   if (weatherRoute) weatherRoute.visible = (v === 'weather');
   if (windArrows) windArrows.mesh.visible = (v === 'weather');
+  const ty = RATIO === 'vertical' ? 1.2 : 1.0;
   if (v === 'weather') {
     controls.enabled = true;
     document.getElementById('pace-panel').classList.add('collapsed');
+    document.getElementById('pace-panel').classList.remove('ratio-show');
     document.getElementById('place-panel').classList.add('collapsed');
+    document.getElementById('place-panel').classList.remove('ratio-show');
     document.getElementById('followCaption').classList.remove('show');
-    const s = camScale(); camera.position.set(0, 19 * s, 15 * s); controls.target.set(0, 0.4, 0);
+    const s = camScale(); camera.position.set(0, 21 * s, 17 * s); controls.target.set(0, ty, 0);
     syncWeather(true);
     return;
   }
@@ -2150,6 +2258,9 @@ function setView(v) {
     controls.enabled = false;
     hidePostcard();
     document.getElementById('pace-panel').classList.add('collapsed');
+    document.getElementById('pace-panel').classList.remove('ratio-show');
+    document.getElementById('place-panel').classList.add('collapsed');
+    document.getElementById('place-panel').classList.remove('ratio-show');
     document.getElementById('followCaption').classList.remove('show');
     initRealMap();
     return;
@@ -2157,17 +2268,25 @@ function setView(v) {
   if (v === 'follow') {
     controls.enabled = false;
     document.getElementById('pace-panel').classList.add('collapsed');
+    document.getElementById('pace-panel').classList.remove('ratio-show');
     document.getElementById('place-panel').classList.add('collapsed');
+    document.getElementById('place-panel').classList.remove('ratio-show');
     document.getElementById('followCaption').classList.add('show');
     snapFollowCamera();
   } else {
     controls.enabled = true;
-    // 宽屏默认只留路线与关键数字，地名清单由右下角按钮按需展开
     if (RATIO !== 'wide') document.getElementById('place-panel').classList.remove('collapsed');
+    if (RATIO === 'vertical' || RATIO === 'wide') {
+      const pp = document.getElementById('pace-panel');
+      pp.classList.remove('collapsed');
+      pp.classList.add('ratio-show');
+    }
     document.getElementById('followCaption').classList.remove('show');
     const s = camScale();
-    if (v === 'overview') { camera.position.set(0, 16 * s, 21 * s); controls.target.set(0, 0.4, 0); }
-    if (v === 'pace') { camera.position.set(0, 24 * s, 8 * s); controls.target.set(0, 0.4, 0); }
+    const wideFull = RATIO === 'wide' ? 0.96 : 1.0;
+    const lookY = RATIO === 'wide' ? ty - 0.55 : ty;
+    if (v === 'overview') { camera.position.set(0, 19 * s * wideFull, 24 * s * wideFull); controls.target.set(0, lookY, 0); }
+    if (v === 'pace') { camera.position.set(0, 28 * s * wideFull, 9 * s * wideFull); controls.target.set(0, lookY, 0); }
   }
 }
 
@@ -2180,10 +2299,10 @@ function renderPortrait(px, py, pz, dir) {
   const { w, h, right, bottom } = PORTRAIT;
   const x = VW - right - w, y = bottom;
   const side = new THREE.Vector3(-dir.z, 0, dir.x);
-  portraitCam.position.set(px + dir.x * 2.55 + side.x * 1.8, py + 1.40, pz + dir.z * 2.55 + side.z * 1.8);
+  portraitCam.position.set(px + dir.x * 2.25 + side.x * 2.20, py + 1.32, pz + dir.z * 2.25 + side.z * 2.20);
   // 镜头别低于脚下的地形，避免从山坡内部往外看
-  portraitCam.position.y = Math.max(portraitCam.position.y, hAt(portraitCam.position.x, portraitCam.position.z) + 0.9);
-  portraitCam.lookAt(px, py + 0.55, pz);
+  portraitCam.position.y = Math.max(portraitCam.position.y, hAt(portraitCam.position.x, portraitCam.position.z) + 0.8);
+  portraitCam.lookAt(px - dir.x * 0.38, py + 0.34, pz - dir.z * 0.38);
   portraitCam.aspect = w / h; portraitCam.updateProjectionMatrix();
   const hidden = [];
   for (const c of world.children) if (c !== avatarGroup && c !== nearScenery && c.visible) { c.visible = false; hidden.push(c); }
@@ -2200,7 +2319,8 @@ function renderPortrait(px, py, pz, dir) {
 const clock = new THREE.Clock();
 const ui = { scrub: -1, time: '', cap: '', portrait: '', camKey: '' };
 let avatarFacing = null;   // 平滑后的朝向角，转身不跳、不来回晃
-let camPos = new THREE.Vector3(0, 16, 21), camLook = new THREE.Vector3(0, 0.4, 0);
+let walkPhase = 0.85, walkAmp = 0.55, lastPx = null, lastPz = null;
+let camPos = new THREE.Vector3(0, 19, 24), camLook = new THREE.Vector3(0, 1.0, 0);
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(0.05, clock.getDelta());
@@ -2218,11 +2338,17 @@ function animate() {
   const a2 = path2D[Math.max(0, i - 6)], b2 = path2D[Math.min(N - 1, i + 6)];
   const dir = new THREE.Vector3(b2.x - a2.x, 0, b2.z - a2.z);
   if (dir.lengthSq() < 1e-8) dir.set(0, 0, 1); else dir.normalize();
+  // 按真实前进距离累计步频：走得快迈得频、停留就自然收住，不是平着滑行
+  const step = lastPx === null ? 0 : Math.min(0.08, Math.hypot(px - lastPx, pz - lastPz));
+  lastPx = px; lastPz = pz;
+  const moving = step > 0.0006;
+  if (moving) walkPhase += step * 13.0;
+  walkAmp += ((moving ? 1 : 0.55) - walkAmp) * (1 - Math.exp(-dt * 8));
+  const grade = Math.max(-0.5, Math.min(0.5,
+    (hAt(px + dir.x * 0.6, pz + dir.z * 0.6) - hAt(px - dir.x * 0.6, pz - dir.z * 0.6)) / 1.2));
   if (avatarGroup) {
-    // 不再在跟随视图放大人物：贴脸放大最容易和近景方块、地形穿插
-    avatarGroup.scale.setScalar(1.0);
+    avatarGroup.scale.setScalar(0.78);
     avatarGroup.position.set(px, py + 0.04, pz);
-    // 姿态在 makeAvatar 里一次性定死，这里只管「朝哪面走」：柔和转身，不做任何摆臂迈腿
     const targetAng = Math.atan2(dir.x, dir.z);
     if (avatarFacing === null) avatarFacing = targetAng;
     else {
@@ -2232,6 +2358,29 @@ function animate() {
       avatarFacing += d * (1 - Math.exp(-dt * 5));
     }
     avatarGroup.rotation.y = avatarFacing;
+    const u = avatarGroup.userData;
+    const sw = Math.sin(walkPhase) * walkAmp;
+    const bounce = Math.abs(Math.sin(walkPhase)) * 0.052 * walkAmp;
+    u.body.position.y = bounce;
+    u.body.rotation.x = 0.05 * walkAmp + grade * 0.22 + Math.sin(walkPhase * 2) * 0.012 * walkAmp;
+    u.body.rotation.z = sw * 0.032;
+    u.head.rotation.x = -u.body.rotation.x * 0.4;
+    u.legL.rotation.x = sw * 0.55;
+    u.legR.rotation.x = -sw * 0.55;
+    u.armL.rotation.x = -sw * 0.26;
+    u.armR.rotation.x = sw * 0.38;
+    u.mist.visible = !moving && !state.playing;
+    for (const f of u.family) {
+      const p = walkPhase + f.phaseOff;
+      const s = Math.sin(p) * walkAmp;
+      f.body.position.y = Math.abs(Math.sin(p)) * 0.044 * walkAmp;
+      f.body.rotation.x = 0.045 * walkAmp + grade * 0.18;
+      f.body.rotation.z = s * 0.035;
+      f.armL.rotation.x = -s * 0.50;
+      f.armR.rotation.x = s * 0.50;
+      f.legL.rotation.x = s * 0.58;
+      f.legR.rotation.x = -s * 0.58;
+    }
   }
   if (nearScenery) {
     nearScenery.visible = state.view === 'follow';
@@ -2339,7 +2488,7 @@ document.getElementById('galleryToggle').onclick = () => {
 function panelOpen(id) {
   const el = document.getElementById(id);
   if (!el) return false;
-  return RATIO === 'vertical' ? el.classList.contains('ratio-show') : !el.classList.contains('collapsed');
+  return RATIO === 'full' ? !el.classList.contains('collapsed') : el.classList.contains('ratio-show');
 }
 function syncChips() {
   const a = document.getElementById('chipPlace'), b = document.getElementById('chipPace');
@@ -2350,12 +2499,13 @@ function setPanel(id, on) {
   const el = document.getElementById(id);
   if (!el) return;
   const other = document.getElementById(id === 'place-panel' ? 'pace-panel' : 'place-panel');
-  if (RATIO === 'vertical') {
-    el.classList.toggle('ratio-show', on);
-    if (on && other) other.classList.remove('ratio-show');
-  } else {
+  if (RATIO === 'full') {
     el.classList.toggle('collapsed', !on);
     if (on && other) other.classList.add('collapsed');
+  } else {
+    el.classList.remove('collapsed');
+    el.classList.toggle('ratio-show', on);
+    if (on && other) other.classList.remove('ratio-show');
   }
   syncChips();
 }

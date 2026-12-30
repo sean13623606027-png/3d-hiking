@@ -41,7 +41,7 @@ if len(rows) < 3:
     print('轨迹点太少（%d 个），换轨迹失败' % len(rows))
     sys.exit(1)
 
-title = src.stem.replace("'", "")
+title = re.sub(r'\.gpx(\.bin_tmp)?$', '', src.stem, flags=re.I).replace("'", "")
 (D / 'default_track.js').write_text(
     "const DEFAULT_TITLE = '%s';\nconst DEFAULT_REALNAMES = false;\n" % title
     + 'const DEFAULT_TRACK = ' + json.dumps(rows, separators=(',', ':')) + ';', encoding='utf-8')
