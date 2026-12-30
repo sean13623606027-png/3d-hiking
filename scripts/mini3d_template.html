@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPX 交互式 3D 微缩徒步地图</title>
+<style>/*__STYLE__*/</style>
+<script type="text/javascript">
+  window._TMapSecurityConfig = {
+    serviceHost: 'http://127.0.0.1:__WB_HTTP_PORT__/_TMapService/_wbt/__WB_TMAP_SECRET__',
+  };
+</script>
+<script src="https://map.qq.com/api/gljs?v=1.exp"></script>
+</head>
+<body>
+<div id="app">
+  <div id="scene"></div>
+  <div id="realmap"></div>
+  <div id="placeLabels"></div>
+  <div class="vignette"></div>
+
+  <div id="hudScale">
+  <div id="realmap-tools">
+    <button class="pill ghost active" data-base="vector">矢量地图</button>
+    <button class="pill ghost" data-base="satellite">卫星影像</button>
+  </div>
+
+  <div id="hud-left">
+    <div class="kicker">TRAIL MINIATURE · 徒步纪行</div>
+    <h1 id="mapTitle">示例徒步纪行</h1>
+    <div class="metrics">
+      <div class="metric"><div class="k">距离</div><div class="v" id="mDist">—</div></div>
+      <div class="metric"><div class="k">用时</div><div class="v" id="mTime">—</div></div>
+      <div class="metric"><div class="k">爬升</div><div class="v" id="mGain">—</div></div>
+    </div>
+    <div class="disclaimer" id="terrainNote">地形依据公开高程数值与腾讯地图官方底图重建，非测绘地图</div>
+  </div>
+
+  <div id="hud-right">
+    <div class="toolrow" id="viewRow">
+      <button class="pill view-btn active" data-view="overview">全图</button>
+      <button class="pill view-btn" data-view="follow">像素小人</button>
+      <button class="pill view-btn" data-view="pace">步速分段</button>
+      <button class="pill view-btn" data-view="real">真实地图</button>
+      <button class="pill view-btn" data-view="weather">天气实况</button>
+      <button class="pill ghost" id="toolsToggle">⋯ 工具</button>
+    </div>
+    <div class="toolrow" id="toolsRow">
+      <button class="pill ghost" id="placeToggle">地名</button>
+      <button class="pill ghost" id="paceToggle">统计</button>
+      <button class="pill ghost" id="importGPXBtn">导入 GPX</button>
+      <button class="pill ghost" id="importPhotoBtn">导入照片</button>
+      <input type="file" id="importGPX" accept=".gpx,application/gpx+xml" style="display:none">
+      <input type="file" id="importPhotos" accept="image/*" multiple style="display:none">
+    </div>
+    <div class="toolrow" id="ratioRow">
+      <button class="pill ghost ratio-btn" data-ratio="full">自适应</button>
+      <button class="pill ghost ratio-btn active" data-ratio="vertical">竖版 9:16</button>
+      <button class="pill ghost ratio-btn" data-ratio="wide">宽屏 16:9</button>
+    </div>
+  </div>
+
+  <div id="cornerLeft">
+    <div id="cornerChips">
+      <button class="pill ghost" id="chipPlace">地名</button>
+      <button class="pill ghost" id="chipPace">统计</button>
+    </div>
+    <div id="weather-panel">
+      <div class="wp-title">天气实况 <span id="wpSource">读取中</span></div>
+      <div id="wpBody"></div>
+    </div>
+  </div>
+
+  <div id="pace-panel" class="collapsed">
+    <div class="ptitle">步速与停留 <span>累计时间</span></div>
+    <div id="bandRows"></div>
+    <div class="stops-title">停留最久的三段</div>
+    <div id="stopRows"></div>
+  </div>
+
+  <div id="place-panel">
+    <div class="ptitle">这条线走到的地方 <span>仅路线地名</span></div>
+    <div id="placeRows"></div>
+    <div class="place-note">只标本次轨迹上的地点，不标周边景区和邻峰；点任一条可在真实地图里定位。</div>
+    <div class="surface-legend" id="surfaceLegend"></div>
+    <div class="surface-legend" id="terrainLegend"></div>
+  </div>
+
+  <div id="followCaption"></div>
+
+  <div id="hud-bottom">
+    <div class="timeline">
+      <button id="playBtn">⏸</button>
+      <input type="range" id="scrub" min="0" max="1000" value="0">
+      <div id="timeLabel">00:00 / 00:00</div>
+    </div>
+    <div class="gallery-head">
+      <span id="galleryCount">沿途影像 4 张</span>
+      <button id="galleryToggle">收起 ▾</button>
+    </div>
+    <div id="gallery"></div>
+  </div>
+  </div><!-- /#hudScale -->
+
+  <div id="portraitBox">
+    <div class="pb-tag" id="portraitTag">人物特写</div>
+    <div class="pb-cap" id="portraitCap">紫冲锋衣 · 黑毛线帽 · 灰黑背包 · 红保温杯</div>
+  </div>
+
+  <svg id="linkSvg"></svg>
+  <div id="postcard">
+    <button class="pc-close">×</button>
+    <img src="" alt="">
+    <div class="pc-body"><div class="pc-title"></div><div class="pc-time"></div></div>
+  </div>
+  <div id="placeTip"></div>
+  <div id="drop">松开载入 GPX 或沿途照片</div>
+  <div id="loading">正在生成 3D 微缩地形…</div>
+</div>
+<script>/*__THREE__*/</script>
+<script>/*__ORBIT__*/</script>
+<script>/*__EXIFR__*/</script>
+<script>/*__TRACK__*/</script>
+<script>/*__TERRAIN_DATA__*/</script>
+<script>/*__WATER_DATA__*/</script>
+<script>/*__WEATHER_DATA__*/</script>
+<script>/*__WEATHER__*/</script>
+<script>/*__APP__*/</script>
+</body>
+</html>

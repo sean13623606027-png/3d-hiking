@@ -1,0 +1,17 @@
+# 第三方大文件，克隆后运行 python scripts/fetch_vendor.py 下载
+scripts/three.min.js
+scripts/OrbitControls.js
+scripts/exifr.min.js
+
+# 运行时生成数据与缓存
+__pycache__/
+*.pyc
+default_track.js
+default_terrain.js
+default_weather.js
+default_water.js
+_terrain_cache.json
+mini3d_map.html
+.preview_url
+*.png
+*.mp4
