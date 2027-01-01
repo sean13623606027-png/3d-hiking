@@ -5,6 +5,7 @@ const Weather = (function () {
   const FIELDS = 'temperature_2m,precipitation,weather_code,wind_speed_10m,wind_direction_10m,'
                + 'wind_gusts_10m,cloud_cover,relative_humidity_2m';
   const API = 'https://api.open-meteo.com/v1/forecast';
+  const ARCHIVE = 'https://archive-api.open-meteo.com/v1/archive';
 
   // 2026-12-27 庙前山一带逐小时实况（离线兜底，太原西山海拔约 1700m）
   const SNAPSHOT = [
@@ -49,36 +50,44 @@ const Weather = (function () {
     const today = localDate(new Date());
     const dayDiff = Math.round((Date.parse(dateStr + 'T00:00:00') - Date.parse(today + 'T00:00:00')) / 86400000);
     const past = Math.min(92, Math.max(3, -dayDiff + 2));
-    const url = API + '?latitude=' + lat.toFixed(4) + '&longitude=' + lon.toFixed(4)
-      + '&hourly=' + FIELDS + '&timezone=Asia%2FShanghai&past_days=' + past
-      + '&forecast_days=1&elevation=' + Math.round(ele);
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 4500);
-    try {
-      const r = await fetch(url, { signal: ctl.signal });
-      if (!r.ok) throw new Error('http ' + r.status);
-      const j = await r.json(), H = j.hourly;
-      if (!H || !H.time) throw new Error('no hourly');
-      const hours = [];
-      for (let i = 0; i < H.time.length; i++) {
-        if (H.time[i].slice(0, 10) !== dateStr) continue;
-        hours.push({ h: +H.time[i].slice(11, 13), temp: H.temperature_2m[i], wind: H.wind_speed_10m[i],
-          dir: H.wind_direction_10m[i], gust: H.wind_gusts_10m[i], cloud: H.cloud_cover[i],
-          prcp: H.precipitation[i], code: H.weather_code[i], rh: H.relative_humidity_2m[i] });
-      }
-      if (hours.length < 3) throw new Error('date out of range');
-      return { date: dateStr, hours, source: 'live', lat, lon, ele, today };
-    } catch (e) {
-      // 浏览器直连不通（预览面板/内网）：用换 GPX 时预取的同源实况
-      if (typeof DEFAULT_WEATHER !== 'undefined' && DEFAULT_WEATHER.date === dateStr
-          && DEFAULT_WEATHER.hours && DEFAULT_WEATHER.hours.length >= 3
-          && Math.abs(DEFAULT_WEATHER.lat - lat) < 0.6 && Math.abs(DEFAULT_WEATHER.lon - lon) < 0.6) {
-        return { date: dateStr, hours: DEFAULT_WEATHER.hours, source: 'prefetched',
-          lat, lon, ele, today, why: String(e) };
-      }
-      // 轨迹日期太旧或断网：回退内置快照
-      return { date: dateStr, hours: SNAPSHOT, source: 'snapshot', lat, lon, ele, today, why: String(e) };
-    } finally { clearTimeout(timer); }
+    const base = 'latitude=' + lat.toFixed(4) + '&longitude=' + lon.toFixed(4)
+      + '&hourly=' + FIELDS + '&timezone=Asia%2FShanghai&elevation=' + Math.round(ele);
+    // 超过预报回溯窗口（约 92 天）的日期改查历史再分析接口，不在窗口内用预报接口
+    const urls = dayDiff < -4
+      ? [ARCHIVE + '?' + base + '&start_date=' + dateStr + '&end_date=' + dateStr]
+      : [API + '?' + base + '&past_days=' + past + '&forecast_days=1',
+         ARCHIVE + '?' + base + '&start_date=' + dateStr + '&end_date=' + dateStr];
+    let lastErr = '';
+    for (const url of urls) {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 5000);
+      try {
+        const r = await fetch(url, { signal: ctl.signal });
+        if (!r.ok) throw new Error('http ' + r.status);
+        const j = await r.json(), H = j.hourly;
+        if (!H || !H.time) throw new Error('no hourly');
+        const hours = [];
+        for (let i = 0; i < H.time.length; i++) {
+          if (H.time[i].slice(0, 10) !== dateStr) continue;
+          hours.push({ h: +H.time[i].slice(11, 13), temp: H.temperature_2m[i], wind: H.wind_speed_10m[i],
+            dir: H.wind_direction_10m[i], gust: H.wind_gusts_10m[i], cloud: H.cloud_cover[i],
+            prcp: H.precipitation[i], code: H.weather_code[i], rh: H.relative_humidity_2m[i] });
+        }
+        if (hours.length < 3) throw new Error('date out of range');
+        return { date: dateStr, hours, source: 'live', lat, lon, ele, today };
+      } catch (e) {
+        lastErr = String(e);
+      } finally { clearTimeout(timer); }
+    }
+    // 浏览器直连不通（预览面板/内网）：用换 GPX 时预取的同源实况
+    if (typeof DEFAULT_WEATHER !== 'undefined' && DEFAULT_WEATHER.date === dateStr
+        && DEFAULT_WEATHER.hours && DEFAULT_WEATHER.hours.length >= 3
+        && Math.abs(DEFAULT_WEATHER.lat - lat) < 0.6 && Math.abs(DEFAULT_WEATHER.lon - lon) < 0.6) {
+      return { date: dateStr, hours: DEFAULT_WEATHER.hours, source: 'prefetched',
+        lat, lon, ele, today, why: lastErr };
+    }
+    // 该日期确实没有可用气象记录：不拿别的月份快照冒充当日数据
+    return { date: dateStr, hours: SNAPSHOT, source: 'snapshot', lat, lon, ele, today, why: lastErr };
   }
 
   // 取当地某小时（可为小数）的天气，线性插值；超出范围取端点

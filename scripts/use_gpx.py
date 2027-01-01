@@ -49,6 +49,8 @@ title = re.sub(r'\.gpx(\.bin_tmp)?$', '', src.stem, flags=re.I).replace("'", "")
 subprocess.run([sys.executable, str(D / 'fetch_weather.py')], check=False)
 # 按新轨迹所在区域重新取真实高程网格，重建沙盘地形形态
 subprocess.run([sys.executable, str(D / 'fetch_terrain.py')], check=False)
+# 按新轨迹所在区域取真实地表覆盖（林地/空地/路网），植被与地表颜色跟着实际走
+subprocess.run([sys.executable, str(D / 'fetch_landcover.py')], check=False)
 # 换轨迹后旧水系线不再适用，清空（待按新路线真实地图水系核实后再写入）
 (D / 'default_water.js').write_text('const WATER_SYSTEM = null;', encoding='utf-8')
 subprocess.run([sys.executable, str(D / 'build_mini3d.py')], check=True)

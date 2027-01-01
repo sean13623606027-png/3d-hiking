@@ -45,8 +45,10 @@
       <button class="pill view-btn" data-view="pace">步速分段</button>
       <button class="pill view-btn" data-view="real">真实地图</button>
       <button class="pill view-btn" data-view="weather">天气实况</button>
+      <button class="pill rec-btn" id="recBtn">● 素材模式</button>
       <button class="pill ghost" id="toolsToggle">⋯ 工具</button>
     </div>
+    <div id="followZoomHint">滚轮缩放 · 右键拖动调俯视 · 镜头固定不晃</div>
     <div class="toolrow" id="toolsRow">
       <button class="pill ghost" id="placeToggle">地名</button>
       <button class="pill ghost" id="paceToggle">统计</button>
@@ -74,14 +76,14 @@
   </div>
 
   <div id="pace-panel" class="collapsed">
-    <div class="ptitle">步速与停留 <span>累计时间</span></div>
+    <div class="ptitle">步速与停留 <span>各档耗时</span></div>
     <div id="bandRows"></div>
-    <div class="stops-title">停留最久的三段</div>
+    <div class="stops-title">歇得最久的三处</div>
     <div id="stopRows"></div>
   </div>
 
   <div id="place-panel">
-    <div class="ptitle">这条线走到的地方 <span>仅路线地名</span></div>
+    <div class="ptitle">沿途标点 <span>只标轨迹上的</span></div>
     <div id="placeRows"></div>
     <div class="place-note">只标本次轨迹上的地点，不标周边景区和邻峰；点任一条可在真实地图里定位。</div>
     <div class="surface-legend" id="surfaceLegend"></div>
@@ -89,6 +91,37 @@
   </div>
 
   <div id="followCaption"></div>
+
+  <div id="recHud">
+    <div class="rec-head">
+      <div class="rec-kicker">TRAIL MEMORY · 徒步纪行</div>
+      <h1 id="recTitle">徒步路线</h1>
+      <div class="rec-sub" id="recSub"></div>
+    </div>
+    <div class="rec-panel">
+      <div class="rec-stats">
+        <div class="rec-stat up"><span class="rk">累计爬升</span><span class="rv" id="recUp">0</span><span class="ru">m</span></div>
+        <div class="rec-stat down"><span class="rk">累计下降</span><span class="rv" id="recDown">0</span><span class="ru">m</span></div>
+        <div class="rec-stat now"><span class="rk">当前海拔</span><span class="rv" id="recEle">0</span><span class="ru">m</span></div>
+        <div class="rec-stat grade"><span class="rk">当前坡度</span><span class="rv" id="recGrade">平路</span></div>
+      </div>
+      <div class="rec-chart">
+        <div class="rec-chart-head">
+          <span class="ch-l">海拔剖面</span>
+          <span class="ch-r" id="recAxis"></span>
+        </div>
+        <svg id="recProfile" viewBox="0 0 1000 150" preserveAspectRatio="none"></svg>
+      </div>
+      <div class="rec-side">
+        <div class="rec-legend">
+          <span class="lg up"><i></i>上坡</span>
+          <span class="lg flat"><i></i>平路</span>
+          <span class="lg down"><i></i>下坡</span>
+        </div>
+        <div class="rec-hint">1 环绕 · 2 跟拍 · 3 全景<br>滚轮缩放 · 右键调视角 · P 无字 · Esc 退出</div>
+      </div>
+    </div>
+  </div>
 
   <div id="hud-bottom">
     <div class="timeline">
@@ -127,6 +160,7 @@
 <script>/*__EXIFR__*/</script>
 <script>/*__TRACK__*/</script>
 <script>/*__TERRAIN_DATA__*/</script>
+<script>/*__LANDCOVER_DATA__*/</script>
 <script>/*__WATER_DATA__*/</script>
 <script>/*__WEATHER_DATA__*/</script>
 <script>/*__WEATHER__*/</script>

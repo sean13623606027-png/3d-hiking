@@ -70,8 +70,8 @@ function parseGPX(text) {
 
 function analyzeTrack(raw) {
   const n = raw.length;
-  const dist = [0], gain = [0], speed = [0], slope = [0];
-  let total = 0, up = 0, t0 = null, t1 = null;
+  const dist = [0], gain = [0], descent = [0], speed = [0], slope = [0];
+  let total = 0, up = 0, down = 0, t0 = null, t1 = null;
   for (let i = 1; i < n; i++) {
     const p = raw[i], q = raw[i - 1];
     const R = 6371000, r1 = q.lat * Math.PI / 180, r2 = p.lat * Math.PI / 180;
@@ -80,7 +80,8 @@ function analyzeTrack(raw) {
     const step = 2 * R * Math.asin(Math.min(1, Math.sqrt(x)));
     total += step; dist.push(total);
     const de = (isFinite(p.ele) && isFinite(q.ele)) ? p.ele - q.ele : 0;
-    if (de > 0) up += de; gain.push(up);
+    if (de > 0) up += de; else down -= de;
+    gain.push(up); descent.push(down);
     const dt = (p.t !== null && q.t !== null) ? Math.max(0.5, p.t - q.t) : 10;
     speed.push(step / dt * 3.6);
     slope.push((step > 0.5 && isFinite(p.ele) && isFinite(q.ele)) ? (p.ele - q.ele) / step : 0);
@@ -107,12 +108,21 @@ function analyzeTrack(raw) {
     if (smSlope[i] > 0.045 && v < 3.8) b = Math.min(b, 1);
     return b;
   });
-  const bandNames = ['停留 · 休息', '慢走 · 吃力', '步行', '快走 · 轻松'];
+  const bandNames = ['停歇', '慢走', '步行', '快走'];
   const bandColors = ['#e0573f', '#efa640', '#4ec39a', '#4a8fe0'];
   const bandTime = [0, 0, 0, 0];
   for (let i = 1; i < n; i++) {
     const dt = (raw[i].t !== null && raw[i - 1].t !== null) ? Math.max(0.5, raw[i].t - raw[i - 1].t) : 10;
     bandTime[bands[i]] += dt;
+  }
+  // 按里程取前后各 70 m 的平均坡度：用于上坡/下坡着色与「当前坡度」，不被 GPS 高程抖动带得一闪一闪
+  const grade = new Array(n).fill(0);
+  let gl = 0, gh = 0;
+  for (let i = 0; i < n; i++) {
+    while (gl < i && dist[i] - dist[gl] > 70) gl++;
+    while (gh < n - 1 && dist[gh + 1] - dist[i] < 70) gh++;
+    const dd = dist[gh] - dist[gl];
+    grade[i] = dd > 1 ? (raw[gh].ele - raw[gl].ele) / dd : 0;
   }
   // 停留聚类
   const stops = [];
@@ -126,8 +136,8 @@ function analyzeTrack(raw) {
   }
   if (cur) stops.push(cur);
   stops.sort((a, b) => b.dur - a.dur);
-  return { raw, dist, gain, speed: sm, bands, bandNames, bandColors, bandTime, stops,
-    total, up, minEle, maxEle, t0, t1, duration: (t1 !== null && t0 !== null) ? Math.max(1, t1 - t0) : n * 10 };
+  return { raw, dist, gain, descent, slope: smSlope, grade, speed: sm, bands, bandNames, bandColors, bandTime, stops,
+    total, up, down, minEle, maxEle, t0, t1, duration: (t1 !== null && t0 !== null) ? Math.max(1, t1 - t0) : n * 10 };
 }
 
 // ---------- 场景 ----------
@@ -157,6 +167,7 @@ controls.target.set(0, 1.0, 0);
 
 // ---------- 画幅取景：竖版 9:16 / 宽屏 16:9 / 自适应 ----------
 function camScale() { return VW / VH < 0.9 ? 1.32 : 1.0; }
+function recCamScale() { return VW / VH < 0.9 ? 1.74 : 1.0; }
 function applyLayout() {
   const app = document.getElementById('app');
   app.classList.remove('ratio-vertical', 'ratio-wide');
@@ -206,6 +217,8 @@ function applyLayout() {
   camera.aspect = VW / VH; camera.updateProjectionMatrix();
   renderer.setSize(VW, VH);
   ui.camKey = '';
+  // 画幅变化后标签字号随之缩放，清掉缓存尺寸重新量
+  for (const it of placeItems.concat(waterLabels)) { it.w = 0; it.h = 0; }
 }
 function setRatio(r) {
   RATIO = r;
@@ -235,6 +248,8 @@ scene.add(world);
 const SIZE = 20, GRID = 240;
 // 真实高程网格（公开 DEM 数值，非地图瓦片）：沙盘形态完全由它决定，而不是拿轨迹凑出来的假山
 let TERRAIN = (typeof DEFAULT_TERRAIN !== 'undefined') ? DEFAULT_TERRAIN : null;
+// 真实地表覆盖（林地 / 开阔地 / 路网建筑），与 DEM 同一套网格；缺数据时退回原来的通用做法
+let LANDCOVER = (typeof DEFAULT_LANDCOVER !== 'undefined') ? DEFAULT_LANDCOVER : null;
 let heightGrid = null;
 let DATA = null;
 let path2D = [];
@@ -252,6 +267,18 @@ function demAtScene(x, z) {
   return (a * (1 - fu) + b * fu) * (1 - fv) + (c * (1 - fu) + d * fu) * fv;
 }
 function elevationAtScene(x, z) { return demAtScene(x, z); }
+// 地表覆盖双线性取值：forest 林地占比 0~1，built 路网/房前硬地占比 0~1
+function landAt(x, z) {
+  if (!LANDCOVER || !LANDCOVER.forest) return null;
+  const n = LANDCOVER.n, f = LANDCOVER.forest, b = LANDCOVER.built;
+  const u = Math.max(0, Math.min(n - 1.001, (x / SIZE + 0.5) * (n - 1)));
+  const v = Math.max(0, Math.min(n - 1.001, (z / SIZE + 0.5) * (n - 1)));
+  const i = Math.floor(u), j = Math.floor(v), fu = u - i, fv = v - j;
+  const k = j * n + i;
+  const p = (arr) => ((arr[k] * (1 - fu) + arr[k + 1] * fu) * (1 - fv)
+                    + (arr[k + n] * (1 - fu) + arr[k + n + 1] * fu) * fv) / 100;
+  return { forest: p(f), built: p(b) };
+}
 // 谷底中心线也按真实高程算：每一行在中部取最低点，再平滑成汇水线
 function buildStreamRow() {
   streamRow = [];
@@ -356,8 +383,14 @@ function makeTerrainMesh() {
         cBank = new THREE.Color(0x34503b), cTea = new THREE.Color(0x3f6234), cTea2 = new THREE.Color(0x58783c),
         cSoil = new THREE.Color(0x79684a), cMoss = new THREE.Color(0x3e5b3b),
         cAlpine = new THREE.Color(0x8d8a72), cFrost = new THREE.Color(0xc9cbbb),
-        cField = new THREE.Color(0x8a7c4e), cField2 = new THREE.Color(0x9c8d59);
+        cField = new THREE.Color(0x8a7c4e), cField2 = new THREE.Color(0x9c8d59),
+        cForestDeep = new THREE.Color(0x1b2d1d), cOpen = new THREE.Color(0xa3ad66),
+        cYard = new THREE.Color(0xa4947c), cCliff = new THREE.Color(0x9a9482);
+  const cTrail = new THREE.Color(0xb8a47c);
   const tmp = new THREE.Color();
+  // 沿轨迹的踩踏土路：直接染在地形顶点色上，比贴在坡上的带状面更稳，近景也不会穿模
+  const trailPts = [];
+  { const st = Math.max(1, Math.floor(path2D.length / 700)); for (let k = 0; k < path2D.length; k += st) trailPts.push(path2D[k]); }
   for (let j = 0; j <= seg; j++) for (let i = 0; i <= seg; i++) {
     const x = (i / seg - 0.5) * SIZE, z = (j / seg - 0.5) * SIZE;
     const y = hAt(x, z);
@@ -368,7 +401,12 @@ function makeTerrainMesh() {
     const t = Math.max(0, Math.min(1, (H - 0.35) / 2.7));
     tmp.copy(cLow).lerp(cGrass, Math.min(1, t * 1.6));
     if (t > 0.55) tmp.lerp(cHigh, (t - 0.55) / 0.45 * 0.85);
-    if (sl > 0.72) tmp.lerp(cRock, Math.min(0.82, (sl - 0.72) * 0.95));
+    // 陡坡露岩：更早出现、更明显的岩色，再叠一层斜向岩纹，山体不像一层绒面
+    if (sl > 0.52) {
+      tmp.lerp(cRock, Math.min(0.86, (sl - 0.52) * 1.02));
+      const rk = 0.94 + 0.06 * Math.sin(x * 5.7 + z * 8.3) * Math.cos(x * 2.9 - z * 4.1);
+      tmp.multiplyScalar(rk);
+    }
     if (sd < 1.5) tmp.lerp(cBank, Math.max(0, 1 - sd / 1.5) * 0.55);
     // 高频草甸斑块 / 土色碎斑，远景纹理更细
     const patch = Math.sin(x * 3.11 + z * 2.37) * Math.cos(x * 2.63 - z * 3.71);
@@ -380,21 +418,33 @@ function makeTerrainMesh() {
     // 高海拔草甸 / 残霜色带
     if (H > 3.30) tmp.lerp(cAlpine, Math.min(0.7, (H - 3.30) * 0.75));
     if (H > 3.85 && patch2 > 0.1) tmp.lerp(cFrost, Math.min(0.45, (H - 3.85) * 0.9));
-    // 茶园条纹区（更密更细的梯田条带）
-    if (x > 2.5 && x < 8.2 && z < -2.0 && z > -8.0) {
-      const stripe = Math.sin(z * 5.2 + x * 0.6) > 0 ? cTea : cTea2;
-      tmp.lerp(stripe, 0.62);
+    // 真实地表覆盖：林子压深绿、空地提成草黄、路网房前转灰褐（数据来自实际影像，不是拍脑袋画的色块）
+    const lc = landAt(x, z);
+    if (lc) {
+      tmp.lerp(cForestDeep, lc.forest * 0.80);
+      if (lc.forest < 0.62) tmp.lerp(cOpen, (0.62 - lc.forest) / 0.62 * 0.62);
+      if (lc.built > 0.14) tmp.lerp(cYard, Math.min(0.78, lc.built * 1.5));
     }
-    // 山脚耕地条块
-    if (x < -2.2 && x > -8.6 && z > 1.4 && z < 4.0) {
-      tmp.lerp(Math.sin(x * 4.1 + z * 1.2) > 0 ? cField : cField2, 0.52);
+    // 土路面：离轨迹越近越像走出来的浅土色，外缘自然过渡回草地
+    let td2 = 1e9;
+    for (let k = 0; k < trailPts.length; k++) {
+      const q = trailPts[k], ddx = q.x - x, ddz = q.z - z, dd = ddx * ddx + ddz * ddz;
+      if (dd < td2) td2 = dd;
     }
-    // 等高线色阶：每 0.26 归一化高度一档，形成微缩沙盘更密的分层感
-    const band = Math.floor(H / 0.26);
-    const bandShade = (band % 2) ? 1.035 : 0.977;
+    const tdist = Math.sqrt(td2);
+    if (tdist < 0.36) { const tt = 1 - tdist / 0.36; tmp.lerp(cTrail, tt * tt * 0.80); }
+    // 曲率明暗：低于四周的沟底压暗、高于四周的梁脊提亮，山是山、沟是沟
+    const nb = (hAt(x + 0.30, z) + hAt(x - 0.30, z) + hAt(x, z + 0.30) + hAt(x, z - 0.30)) / 4;
+    const curv = Math.max(-0.16, Math.min(0.16, y - nb));
+    const ao = 1 + curv * 1.75;
+    // 等高线色阶：每 0.26 归一化高度一档，档间深浅分明、档界压一道细暗线
+    const bandF = H / 0.26, band = Math.floor(bandF);
+    const bandShade = (band % 2) ? 1.062 : 0.952;
+    const edge = Math.abs(bandF - Math.round(bandF));
+    const bandLine = (edge < 0.055 && sl < 0.95) ? 0.90 : 1;
     const grain = (0.94 + 0.10 * Math.sin(x * 11.3 + z * 7.7)
                   + 0.035 * Math.sin(x * 27.1 + z * 19.3) * Math.cos(x * 13.7 - z * 23.9)
-                  + 0.018 * Math.sin(x * 48.7 + z * 41.3)) * bandShade;
+                  + 0.018 * Math.sin(x * 48.7 + z * 41.3)) * bandShade * bandLine * ao;
     col[k * 3] = tmp.r * grain; col[k * 3 + 1] = tmp.g * grain; col[k * 3 + 2] = tmp.b * grain;
   }
   for (let j = 0; j < seg; j++) for (let i = 0; i < seg; i++) {
@@ -411,19 +461,27 @@ function makeTerrainMesh() {
   mesh.receiveShadow = true; mesh.castShadow = true;
   world.add(mesh);
 
-  // 沙盘侧壁与底座
-  const baseY = -1.35, sidePos = [], sideCol = [], sideIdx = [];
-  const sideC = new THREE.Color(0x4b3d2c), sideC2 = new THREE.Color(0x352b20);
+  // 沙盘侧壁与底座：侧壁做成三层地层剖面（表土 / 土层 / 岩层 / 深岩），微缩模型更有厚度
+  const baseY = -0.35, sidePos = [], sideCol = [], sideIdx = [];
+  const strata = [new THREE.Color(0x46362a), new THREE.Color(0x3a2d21),
+                  new THREE.Color(0x2f251b), new THREE.Color(0x241d15)];
+  const STRATA_N = strata.length - 1;
   function addEdge(getter, count) {
-    const start = sidePos.length / 3;
+    const start = sidePos.length / 3, rows = STRATA_N + 1;
     for (let i = 0; i < count; i++) {
       const p = getter(i);
-      sidePos.push(p[0], p[1], p[2], p[0], baseY, p[2]);
-      sideCol.push(sideC.r, sideC.g, sideC.b, sideC2.r, sideC2.g, sideC2.b);
+      for (let l = 0; l <= STRATA_N; l++) {
+        const t = l / STRATA_N;
+        sidePos.push(p[0], p[1] + (baseY - p[1]) * t, p[2]);
+        const c = strata[l];
+        sideCol.push(c.r, c.g, c.b);
+      }
     }
     for (let i = 0; i < count - 1; i++) {
-      const a = start + i * 2, b = a + 1, c = a + 2, d = a + 3;
-      sideIdx.push(a, c, b, b, c, d);
+      for (let l = 0; l < STRATA_N; l++) {
+        const a = start + i * rows + l, b = a + 1, c = a + rows, d = c + 1;
+        sideIdx.push(a, b, c, b, d, c);
+      }
     }
   }
   addEdge(i => { const x = -SIZE / 2 + SIZE * i / seg; return [x, hAt(x, -SIZE / 2), -SIZE / 2]; }, w);
@@ -449,7 +507,7 @@ function makeContours() {
     const t = (lv - ay) / (by - ay || 1e-6);
     return [ax + (bx - ax) * t, lv + 0.014, az + (bz - az) * t];
   };
-  for (let lv = 0.36; lv < 6.30; lv += 0.33) {
+  for (let lv = 0.36; lv < 6.30; lv += 0.30) {
     for (let j = 0; j < GRID; j++) for (let i = 0; i < GRID; i++) {
       const x = (i / GRID - 0.5) * SIZE, z = (j / GRID - 0.5) * SIZE;
       const a = heightGrid[j * w + i], b = heightGrid[j * w + i + 1];
@@ -467,7 +525,7 @@ function makeContours() {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(lines, 3));
   const mesh = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({
-    color: 0xd8c795, transparent: true, opacity: 0.18, depthWrite: false
+    color: 0xd8c795, transparent: true, opacity: 0.26, depthWrite: false
   }));
   world.add(mesh);
 }
@@ -606,7 +664,7 @@ function makeVegetation() {
     snow: mat(0xd2d5ca)
   };
   const pines = [], maples = [], maples2 = [], bushes = [], grasses = [], rocks = [], teas = [],
-        shrubs = [], flowers = [], stumps = [], snow = [], ferns = [];
+        shrubs = [], flowers = [], stumps = [], snow = [], ferns = [], boulders = [];
   const dummy = new THREE.Object3D();
   function inst(geo, material, list, yOff, sx, sy, sz, shadow) {
     if (!list.length) return;
@@ -620,7 +678,7 @@ function makeVegetation() {
     });
     im.instanceMatrix.needsUpdate = true; world.add(im);
   }
-  for (let k = 0; k < 3600; k++) {
+  for (let k = 0; k < 6800; k++) {
     const x = (rnd() - 0.5) * (SIZE - 1.6), z = (rnd() - 0.5) * (SIZE - 1.6);
     if (streamDist(x, z) < 0.95) continue;
     // 轨迹两侧留出开阔带，让路线一眼可见
@@ -637,12 +695,19 @@ function makeVegetation() {
       if (d2 < nearCam) nearCam = d2;
     }
     if (nearCam < 0.85) continue;
-    if (x > -7.5 && x < -3.8 && z > 3.2 && z < 7.2) continue;
-    if (x > 2.5 && x < 8.2 && z < -2.0 && z > -8.0) continue;
     const y = hAt(x, z), sl = slopeAt(x, z);
     if (sl > 1.7) continue;
-    const item = { x, y, z, s: 0.55 + rnd() * 0.55, ry: rnd() * 6.28 };
+    const item = { x, y, z, s: 0.44 + rnd() * 0.46, ry: rnd() * 6.28 };
     const type = rnd();
+    // 实际地图上的空地 / 路边 / 房前硬地不长树，只留矮草、碎石、野花和蕨叶
+    const lc = landAt(x, z);
+    if (lc && (lc.forest < 0.34 || lc.built > 0.34)) {
+      if (type < 0.46) grasses.push(item);
+      else if (type < 0.76) rocks.push(item);
+      else if (type < 0.90) flowers.push(item);
+      else ferns.push(item);
+      continue;
+    }
     // 高海拔残雪斑，远景多一层色块
     if (y > 3.45 && type < 0.20) { snow.push(item); continue; }
     // 开阔带里只留矮草、碎石、野花和蕨叶，树退到更远处
@@ -653,22 +718,17 @@ function makeVegetation() {
       else ferns.push(item);
       continue;
     }
-    if (sl > 1.0 && type < 0.48) rocks.push(item);
-    else if (type < 0.38) pines.push(item);
-    else if (type < 0.49) maples.push(item);
-    else if (type < 0.57) maples2.push(item);
-    else if (type < 0.66) shrubs.push(item);
-    else if (type < 0.76) bushes.push(item);
-    else if (type < 0.84) grasses.push(item);
-    else if (type < 0.90) flowers.push(item);
-    else if (type < 0.95) ferns.push(item);
+    if (sl > 1.25 && type < 0.11) boulders.push(item);
+    else if (sl > 1.0 && type < 0.48) rocks.push(item);
+    else if (type < 0.58) pines.push(item);
+    else if (type < 0.67) maples.push(item);
+    else if (type < 0.73) maples2.push(item);
+    else if (type < 0.81) shrubs.push(item);
+    else if (type < 0.89) bushes.push(item);
+    else if (type < 0.94) grasses.push(item);
+    else if (type < 0.975) flowers.push(item);
+    else if (type < 0.992) ferns.push(item);
     else stumps.push(item);
-  }
-  // 茶园梯田：按等高条带排布的小方块茶丛
-  for (let z = -7.85; z < -2.05; z += 0.40) for (let x = 2.65; x < 8.15; x += 0.48) {
-    if (Math.sin(z * 5.2 + x * 0.6) < -0.05) continue;
-    if (slopeAt(x, z) > 1.15) continue;
-    teas.push({ x, y: hAt(x, z), z, s: 0.72 + rnd() * 0.35, ry: 0 });
   }
   inst(G(0.075, 0.36, 0.075), M.trunk, [...pines, ...maples, ...maples2], 0.18, 1, 1, 1, false);
   inst(G(0.62, 0.26, 0.62), M.pine1, pines, 0.43, 1, 1, 1, true);
@@ -682,6 +742,9 @@ function makeVegetation() {
   inst(G(0.60, 0.26, 0.60), M.mapleLo, maples2, 0.45, 1, 1, 1, true);
   inst(G(0.60, 0.30, 0.60), M.maple2, maples2, 0.64, 1, 1, 1, false);
   inst(G(0.40, 0.24, 0.40), M.maple2Hi, maples2, 0.86, 1, 1, 1, false);
+  // 树冠顶簇：在平顶再叠一小块亮色，阔叶树从方块团变成有轮廓的树冠
+  inst(G(0.26, 0.17, 0.26), M.mapleHi, maples, 1.02, 1, 1, 1, false);
+  inst(G(0.26, 0.17, 0.26), M.maple2Hi, maples2, 1.02, 1, 1, 1, false);
   // 分层灌木 / 蕨叶 / 野花 / 树桩 / 残雪
   inst(G(0.34, 0.18, 0.34), M.shrub, shrubs, 0.10, 1, 1, 1, false);
   inst(G(0.22, 0.14, 0.22), M.shrubHi, shrubs, 0.26, 1, 1, 1, false);
@@ -692,6 +755,8 @@ function makeVegetation() {
   inst(G(0.30, 0.06, 0.28), M.snow, snow, 0.03, 1, 1, 1, false);
   inst(G(0.28, 0.20, 0.28), M.bush, bushes, 0.12, 1.2, 0.8, 1.2, false);
   inst(G(0.09, 0.16, 0.09), M.grass, grasses, 0.08, 1, 1, 1, false);
+  inst(G(0.48, 0.30, 0.42), M.rock, boulders, 0.13, 1, 1, 1, true);
+  inst(G(0.30, 0.18, 0.27), M.rockHi, boulders, 0.33, 1, 1, 1, false);
   inst(G(0.26, 0.16, 0.22), M.rock, rocks, 0.07, 1, 1, 1, false);
   inst(G(0.13, 0.07, 0.12), M.rockHi, rocks, 0.17, 1, 1, 1, false);
   inst(G(0.24, 0.17, 0.30), M.tea, teas, 0.10, 1, 1, 1, false);
@@ -704,7 +769,24 @@ function makeVillage() {
   const tileMat = new THREE.MeshStandardMaterial({ color: 0x59534c, roughness: 0.9 });
   const woodMat = new THREE.MeshStandardMaterial({ color: 0x6f5338, roughness: 0.95 });
   const yardMat = new THREE.MeshStandardMaterial({ color: 0xa8977a, roughness: 1 });
-  const houses = [[-6.6, 5.6, 0.3], [-5.3, 6.4, -0.5], [-6.8, 4.2, 0.8], [5.6, 5.2, 0.4], [6.8, 3.9, -0.3]];
+  const shadeMat = new THREE.MeshStandardMaterial({ color: 0x2f2b27, roughness: 0.95 });
+  const frameMat = new THREE.MeshStandardMaterial({ color: 0xdcd6c4, roughness: 0.85 });
+  const stoneMat = new THREE.MeshStandardMaterial({ color: 0x9a978b, roughness: 0.95 });
+  // 房子只盖在实际地图有建筑/硬地簇的位置（真实地表覆盖数据给的坐标），不再按固定坐标乱放
+  let houses = [[-6.6, 5.6, 0.3], [-5.3, 6.4, -0.5], [-6.8, 4.2, 0.8], [5.6, 5.2, 0.4], [6.8, 3.9, -0.3]];
+  if (LANDCOVER && LANDCOVER.villages && LANDCOVER.villages.length) {
+    houses = [];
+    const offs = [[-0.55, -0.42, 0.35], [0.62, 0.30, -0.42], [0.10, 0.92, 0.72], [-0.86, 0.46, -0.68], [0.92, -0.58, 0.18]];
+    LANDCOVER.villages.filter(v => v.cells >= 8 && Math.abs(v.x) < 7.4 && Math.abs(v.z) < 7.4).slice(0, 3).forEach((v, k) => {
+      const cnt = k === 0 ? 3 : 2;
+      for (let i = 0; i < cnt; i++) {
+        const o = offs[(k * 2 + i) % offs.length];
+        houses.push([v.x + o[0], v.z + o[1], o[2]]);
+      }
+    });
+    if (!houses.length) houses = [[-6.6, 5.6, 0.3], [-5.3, 6.4, -0.5], [5.6, 5.2, 0.4]];
+  }
+  if (!houses.length) houses = [[-6.6, 5.6, 0.3], [-5.3, 6.4, -0.5], [5.6, 5.2, 0.4]];
   for (const [x, z, ry] of houses) {
     const y = hAt(x, z);
     const g = new THREE.Group(); g.position.set(x, y, z); g.rotation.y = ry;
@@ -721,7 +803,16 @@ function makeVillage() {
     for (const wx of [-0.30, 0.30]) {
       const win = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.13, 0.02), woodMat);
       win.position.set(wx, 0.40, 0.37); g.add(win);
+      const sill = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.03, 0.045), frameMat);
+      sill.position.set(wx, 0.322, 0.378); g.add(sill);
     }
+    // 屋檐阴影线、烟囱、门前石阶：近看是一栋小房子，不是白方块
+    const eave = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.05, 0.78), shadeMat);
+    eave.position.set(0, 0.60, 0); g.add(eave);
+    const chim = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.34, 0.13), stoneMat);
+    chim.position.set(0.28, 0.88, -0.12); chim.castShadow = true; g.add(chim);
+    const step = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.05, 0.14), stoneMat);
+    step.position.set(0, 0.026, 0.44); step.receiveShadow = true; g.add(step);
     // 院坝（不再排白色院墙，避免远景看成多余的三排长条）
     const yard = new THREE.Mesh(new THREE.BoxGeometry(1.35, 0.05, 0.42), yardMat);
     yard.position.set(0, 0.025, 0.62); yard.receiveShadow = true; g.add(yard);
@@ -730,7 +821,8 @@ function makeVillage() {
   // 村口两棵像素树 + 一根路灯杆
   const treeTrunk = new THREE.MeshStandardMaterial({ color: 0x5a4330, roughness: 1 });
   const treeLeaf = new THREE.MeshStandardMaterial({ color: 0x3c6a42, roughness: 0.95 });
-  for (const [tx, tz] of [[-7.5, 3.3], [7.6, 6.2]]) {
+  const [hx0, hz0] = houses[0];
+  for (const [tx, tz] of [[hx0 - 1.15, hz0 + 0.75], [hx0 + 1.35, hz0 - 0.65]]) {
     const ty = hAt(tx, tz);
     const tr = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.55, 0.10), treeTrunk);
     tr.position.set(tx, ty + 0.28, tz); world.add(tr);
@@ -741,10 +833,10 @@ function makeVillage() {
     }
   }
   const pole = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.9, 0.05), woodMat);
-  pole.position.set(-4.1, hAt(-4.1, 6.0) + 0.45, 6.0); world.add(pole);
+  pole.position.set(hx0 + 1.55, hAt(hx0 + 1.55, hz0 + 0.85) + 0.45, hz0 + 0.85); world.add(pole);
   const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.12, 0.20),
     new THREE.MeshStandardMaterial({ color: 0xffe1a0, emissive: 0xffc46a, emissiveIntensity: 0.6 }));
-  lamp.position.set(-4.1, hAt(-4.1, 6.0) + 0.95, 6.0); world.add(lamp);
+  lamp.position.set(hx0 + 1.55, hAt(hx0 + 1.55, hz0 + 0.85) + 0.95, hz0 + 0.85); world.add(lamp);
 }
 
 // ---------- 远景微缩地标：塔架 / 亭子 / 经幡 / 电杆 / 里程碑 / 跌水 / 底座刻度 ----------
@@ -840,15 +932,8 @@ function makeLandmarks() {
     A(p.x - nz / L * 0.32, py + 0.16, p.z + nx / L * 0.32, 0.13, 0.32, 0.10, C.white);
     A(p.x - nz / L * 0.32, py + 0.30, p.z + nx / L * 0.32, 0.15, 0.05, 0.12, C.gold);
   }
-  // 溪谷跌水：几处白浪方块 + 小石坝
-  for (let k = 0; k < 7; k++) {
-    const z = -7.6 + k * 2.45, cx = streamCenterX(z), y = hAt(cx, z);
-    A(cx, y + 0.16, z, 0.95, 0.07, 0.16, C.stone);
-    for (let s = -2; s <= 2; s++) A(cx + s * 0.18, y + 0.21, z + 0.24,
-      0.14, 0.05, 0.10, s % 2 ? C.white : '#cfe0dc');
-  }
   // 底座刻度与指南针（微缩沙盘的仪器感）
-  const baseY = -1.34;
+  const baseY = -0.34;
   for (let k = 0; k <= 20; k++) {
     const v = -SIZE / 2 + k;
     const long = k % 5 === 0;
@@ -944,8 +1029,9 @@ function surfaceSegments(type) {
   return segs;
 }
 // 在 3D 沙盘上把两种路面真正做出来：柏油车道 + 中心虚线 + 路肩；土径山路 + 碎石 + 台阶 + 路标
+let surfaceGroup = null;
 function makeSurfaceRoads() {
-  const g = new THREE.Group(); world.add(g);
+  const g = new THREE.Group(); world.add(g); surfaceGroup = g;
   for (const pts of surfaceSegments(1)) {
     g.add(makeRibbon(pts, null, 0.205, 0.070, ['#4e4d49'], 0.98));
     g.add(makeRibbon(pts, null, 0.155, 0.076, ['#63615b'], 0.55));
@@ -1045,10 +1131,12 @@ function makeRibbon(points, bands, halfWidth, yOff, colors, opacity) {
     const dx = q.x - r.x, dz = q.z - r.z;
     const len = Math.hypot(dx, dz) || 1;
     const nx = -dz / len, nz = dx / len;
-    const y = hAt(p.x, p.z) + yOff;
+    // 两侧边线各自按所在地面的真实高程落点，横坡上也不会被山体顶穿、半边悬空
+    const lx = p.x + nx * halfWidth, lz = p.z + nz * halfWidth;
+    const rx = p.x - nx * halfWidth, rz = p.z - nz * halfWidth;
     const c = new THREE.Color(colors[bands ? bands[i] : 0]);
-    pos.push(p.x + nx * halfWidth, y, p.z + nz * halfWidth);
-    pos.push(p.x - nx * halfWidth, y, p.z - nz * halfWidth);
+    pos.push(lx, hAt(lx, lz) + yOff, lz);
+    pos.push(rx, hAt(rx, rz) + yOff, rz);
     col.push(c.r, c.g, c.b, c.r, c.g, c.b);
     if (i < N - 1) { const a = i * 2; idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3); }
   }
@@ -1059,13 +1147,30 @@ function makeRibbon(points, bands, halfWidth, yOff, colors, opacity) {
   const mat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: opacity < 1, opacity });
   return new THREE.Mesh(geo, mat);
 }
+// 坡度着色：素材模式下路线按上坡 / 下坡 / 平路分色，爬升和下降在沙盘上一眼看得出来
+const SLOPE_COLORS = ['#1f8a6d', '#4fae8e', '#f0e2b8', '#f4a25f', '#e8683a', '#cf3f22'];
+function slopeColorIndex(v) {
+  if (v <= -0.095) return 0;
+  if (v <= -0.04) return 1;
+  if (v < 0.04) return 2;
+  if (v < 0.075) return 3;
+  if (v < 0.11) return 4;
+  return 5;
+}
 function rebuildRoute() {
   if (routeGroup) world.remove(routeGroup);
   routeGroup = new THREE.Group(); world.add(routeGroup);
-  const bands = state.view === 'pace' ? DATA.bands : DATA.bands.map(() => 1);
-  const colors = state.view === 'pace' ? DATA.bandColors : ['#f4d9a0', '#f4d9a0', '#f4d9a0', '#f4d9a0'];
-  routeGroup.add(makeRibbon(path2D, bands, 0.135, 0.12, ['#ffffff'], 0.28));
-  routeGroup.add(makeRibbon(path2D, bands, 0.112, 0.16, colors, 1));
+  const bySlope = state.rec && DATA.grade;
+  const bands = bySlope ? DATA.grade.map(slopeColorIndex)
+    : (state.view === 'pace' ? DATA.bands : DATA.bands.map(() => 1));
+  const colors = bySlope ? SLOPE_COLORS
+    : (state.view === 'pace' ? DATA.bandColors : ['#f4d9a0', '#f4d9a0', '#f4d9a0', '#f4d9a0']);
+  // 近景小人视图里两条带状路线都收起（贴地土路已经染在地形上，带状面贴坡会撕边、压脚）
+  for (const rb of [makeRibbon(path2D, bands, 0.135, 0.12, ['#ffffff'], 0.28),
+                    makeRibbon(path2D, bands, 0.112, 0.16, colors, 1)]) {
+    rb.userData.nearHide = true;
+    routeGroup.add(rb);
+  }
   // 当前位置光环
   const ring = new THREE.Mesh(new THREE.RingGeometry(0.15, 0.24, 32),
     new THREE.MeshBasicMaterial({ color: 0xffe6a8, side: THREE.DoubleSide, transparent: true, opacity: 0.9 }));
@@ -1074,7 +1179,7 @@ function rebuildRoute() {
 }
 let lastRouteKey = '';
 function currentRouteKey() {
-  return state.view + '|' + (DATA ? DATA.raw.length + ':' + Math.round(DATA.total) : '');
+  return state.view + '|' + (state.rec ? 'r' + state.recCam : '') + '|' + (DATA ? DATA.raw.length + ':' + Math.round(DATA.total) : '');
 }
 
 // ---------- 像素小人（按真人穿着：紫色冲锋衣 / 黑毛线帽 / 深灰裤 / 灰黑背包 / 红保温杯） ----------
@@ -1260,7 +1365,7 @@ function makeFamily() {
     const armR = new THREE.Group(); armR.position.set(0.165, 0.55, 0); body.add(armR);
     const legL = new THREE.Group(); legL.position.set(-0.072, 0.29, 0); body.add(legL);
     const legR = new THREE.Group(); legR.position.set(0.072, 0.29, 0); body.add(legR);
-    out.push({ root, body, armL, armR, legL, legR, phaseOff });
+    out.push({ root, body, armL, armR, legL, legR, phaseOff, lx: x, lz: z });
     return { body, armL, armR, legL, legR };
   }
   // 完整五官（眉、眼白、黑瞳、鼻、嘴、腮红），保证三个新加的小人特写里有表情
@@ -1286,8 +1391,11 @@ function makeFamily() {
   const wf = person(-0.68, -0.48, 0.90, 0.9);
   fBox(wf.body, 0.28, 0.30, 0.18, dark, 0, 0.47, 0);
   fBox(wf.body, 0.29, 0.045, 0.19, 0x303238, 0, 0.61, 0);
-  fBox(wf.body, 0.26, 0.14, 0.18, 0xd93e4f, 0, 0.28, 0);
-  fBox(wf.body, 0.34, 0.22, 0.24, 0xd93e4f, 0, 0.12, 0);
+  // 红裙改成及膝短裙：裙身分三层 + 外扩裙摆 + 裙褶，裙摆下面露出两条小腿和白鞋，走路时两腿分明
+  fBox(wf.body, 0.31, 0.15, 0.21, 0xd93e4f, 0, 0.385, 0);
+  fBox(wf.body, 0.34, 0.09, 0.24, 0xc43446, 0, 0.285, 0);
+  fBox(wf.body, 0.35, 0.028, 0.25, 0xa62a38, 0, 0.238, 0);
+  for (const sgn of [-1, 1]) fBox(wf.body, 0.035, 0.085, 0.012, 0xb92e3f, sgn * 0.082, 0.285, 0.126);
   fBox(wf.body, 0.23, 0.23, 0.21, skin, 0, 0.79, 0);
   fBox(wf.body, 0.27, 0.085, 0.25, hair, 0, 0.91, -0.01);
   fBox(wf.body, 0.27, 0.27, 0.10, hair, 0, 0.77, -0.11);
@@ -1305,8 +1413,11 @@ function makeFamily() {
   fBox(wf.armR, 0.09, 0.085, 0.11, dark, 0.020, 0, 0);
   fBox(wf.armL, 0.075, 0.19, 0.085, skin, -0.020, -0.14, 0);
   fBox(wf.armR, 0.075, 0.19, 0.085, skin, 0.020, -0.14, 0);
-  fBox(wf.legL, 0.12, 0.06, 0.16, 0xa88a68, 0, -0.09, 0.02);
-  fBox(wf.legR, 0.12, 0.06, 0.16, 0xa88a68, 0, -0.09, 0.02);
+  for (const lg of [wf.legL, wf.legR]) {
+    fBox(lg, 0.078, 0.28, 0.088, 0xe6b98f, 0, -0.15, 0);   // 腿（上段被裙摆盖住，下段露小腿）
+    fBox(lg, 0.086, 0.05, 0.098, 0xf3efe6, 0, -0.245, 0);   // 短袜
+    fBox(lg, 0.096, 0.06, 0.155, 0xeeeae2, 0, -0.26, 0.022); // 白鞋
+  }
 
   // 老大（女儿 12 岁）：橙红鸭舌帽 + 黑灰拼色长袖(胸前白 8) + 灰紫紧身裤 + 白鞋（第二排右侧）
   const dt = person(0.92, -0.48, 0.88, 2.1);
@@ -1345,33 +1456,46 @@ function makeFamily() {
   return out;
 }
 
-// ---------- 近景像素背景：跟着小人走的一小片方块地景 ----------
+// ---------- 近景像素地景：贴着真实地形铺的一小段路 + 路边小景，人物身边留空不穿模 ----------
 let nearScenery = null, nearRoad = null, nearTrail = null;
+let nearKinds = null, nearActive = null;
+const NEAR_U = 0.12, NEAR_TILE_LIFT = 0.10, NEAR_LIFT_OFF = 0.02, NEAR_HALF_X = 0.60;
+const NEAR_TOP = 0.056;
+// 一家四口在近景局部坐标里的落位（紫衣本体在原点，其余三个按 0.78 缩放后的站位），用来给地景挖空
+const NEAR_PEOPLE = [
+  { x: 0, z: 0, r: 0.26 },
+  { x: -0.68 * 0.78, z: -0.48 * 0.78, r: 0.24 },
+  { x: 0.92 * 0.78, z: -0.48 * 0.78, r: 0.22 },
+  { x: -0.24 * 0.78, z: -1.14 * 0.78, r: 0.20 }
+];
+const nearDummy = new THREE.Object3D();
+function nearHitsPerson(x, z, hx, hz) {
+  for (const p of NEAR_PEOPLE) {
+    if (Math.abs(x - p.x) < hx + p.r && Math.abs(z - p.z) < hz + p.r) return true;
+  }
+  return false;
+}
 function makeNearScenery() {
   nearScenery = new THREE.Group(); world.add(nearScenery);
-  // 先绕 y 转向、再按局部 x 倾斜，地砖才能顺着真实坡度铺，不会一头扎进山里
   nearScenery.rotation.order = 'YXZ';
-  const U = 0.12, cube = new THREE.BoxGeometry(U * 0.94, U * 0.94, U * 0.94);
+  const U = NEAR_U, cube = new THREE.BoxGeometry(U * 0.94, U * 0.94, U * 0.94);
   const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.96 });
-  const dummy = new THREE.Object3D(), rnd = randSeed(1207);
-  function meshOf(list, cast) {
-    const im = new THREE.InstancedMesh(cube, mat, list.length);
-    list.forEach((it, i) => {
-      dummy.position.set(it.x, it.y, it.z);
-      dummy.scale.set(it.sx || 1, it.sy || 1, it.sz || 1);
-      dummy.rotation.set(0, it.ry || 0, 0);
-      dummy.updateMatrix(); im.setMatrixAt(i, dummy.matrix);
-      im.setColorAt(i, new THREE.Color(it.c));
-    });
-    im.instanceMatrix.needsUpdate = true;
-    if (im.instanceColor) im.instanceColor.needsUpdate = true;
+  const rnd = randSeed(1207);
+  function pack(list, cast, parent) {
+    const im = new THREE.InstancedMesh(cube, mat, Math.max(1, list.length));
+    im.frustumCulled = false;
     im.castShadow = !!cast; im.receiveShadow = true;
-    return im;
+    const col = new THREE.Color();
+    list.forEach((it, i) => { col.set(it.c); im.setColorAt(i, col); });
+    if (im.instanceColor) im.instanceColor.needsUpdate = true;
+    parent.add(im);
+    return { im, items: list };
   }
+  // 路面地砖：只铺轨迹两侧 ±0.60 的窄条，逐块按真实高程贴地，不再被山体盖住、也不扎进山体
   function ground(kind) {
-    const list = [], N = 23, half = (N - 1) / 2;
-    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-      const x = (i - half) * U, z = (j - half) * U, r = rnd();
+    const list = [], rows = 23, half = (rows - 1) / 2, cols = 5;
+    for (let j = 0; j < rows; j++) for (let i = -cols; i <= cols; i++) {
+      const x = i * U, z = (j - half) * U, r = rnd();
       let c;
       if (kind === 'road') {
         if (Math.abs(x) < 0.52) {
@@ -1392,94 +1516,94 @@ function makeNearScenery() {
           c = r < 0.38 ? '#4c6b40' : (r < 0.70 ? '#5b7d48' : (g2 > 0.6 ? '#6a8f4d' : '#3f5f38'));
         }
       }
-      list.push({ x, y: -0.10 + (r - 0.5) * 0.016, z, c });
+      list.push({ x, y: -0.10 + (r - 0.5) * 0.012, z, sx: 1, sy: 1, sz: 1, ry: 0, lift: NEAR_TILE_LIFT, c });
     }
     return list;
   }
   function props(kind) {
-    const list = [];
-    const P = (x, y, z, sx, sy, sz, c, ry) => {
-      // 一家四口前后排所占范围留空：转身、镜头拉近时方块不会插进身体
-      if ((sy > 0.5 || sx > 1.2 || sz > 1.2) && Math.abs(x) < 0.66 && z > -1.10 && z < 0.40) return;
-      // 相机在人物前方偏左（局部 x 负、z 正），那条通道里不放高物件
-      if (sy > 1.2 && x < -0.9 && z > 0.2) return;
-      list.push({ x, y, z, sx, sy, sz, c, ry: ry || 0 });
-    };
+    const out = [];
+    // 一组一起摆的小物件：只要有一块蹭到人物站位，整组都不要（避免树冠削一半、树干还立着）
+    function group(pieces) {
+      for (const it of pieces) {
+        const hx = NEAR_U * 0.5 * Math.abs(it.sx), hz = NEAR_U * 0.5 * Math.abs(it.sz);
+        if (nearHitsPerson(it.x, it.z, hx, hz)) return;
+      }
+      for (const it of pieces) out.push(it);
+    }
+    const mk = (x, y, z, sx, sy, sz, c, ry) => ({
+      x, y, z, sx, sy, sz, ry: ry || 0, c,
+      lift: Math.abs(x) <= NEAR_HALF_X + 0.02 ? NEAR_TILE_LIFT : NEAR_LIFT_OFF
+    });
     if (kind === 'road') {
       // 中心虚线 + 两侧白边线（细砖连排）
       for (let z = -1.32; z <= 1.32; z += 0.40) {
-        P(0, 0.005, z, 0.42, 0.12, 1.15, '#f0dfa4');
-        for (const s of [-1, 1]) P(0.60 * s, 0.004, z, 0.20, 0.10, 1.30, '#d9d4c2');
-        for (const s of [-1, 1]) P(0.72 * s, 0.012, z, 0.55, 0.30, 0.90, '#c9c3b1');
+        group([mk(0, 0.005, z, 0.42, 0.12, 1.15, '#f0dfa4')]);
+        for (const s of [-1, 1]) group([mk(0.60 * s, 0.004, z, 0.20, 0.10, 1.30, '#d9d4c2')]);
+        for (const s of [-1, 1]) group([mk(0.72 * s, 0.012, z, 0.55, 0.30, 0.90, '#c9c3b1')]);
       }
-      // 护栏柱 + 双层横杆 + 柱顶反光块
+      // 护栏柱 + 双层横杆 + 柱顶反光块（横杆拆成小节，照着人物站位挖空就不会整根消失）
       for (const s of [-1, 1]) {
-        for (let z = -1.30; z <= 1.30; z += 0.52) {
-          P(0.98 * s, 0.19, z, 0.42, 2.4, 0.42, '#8d8778');
-          P(0.98 * s, 0.34, z, 0.34, 0.28, 0.34, '#d8d2c0');
-        }
-        P(0.98 * s, 0.24, 0, 0.20, 0.16, 9.0, '#b0aa99');
-        P(0.98 * s, 0.13, 0, 0.20, 0.12, 9.0, '#9c9686');
+        for (let z = -1.30; z <= 1.30; z += 0.52)
+          group([mk(0.98 * s, 0.19, z, 0.42, 2.4, 0.42, '#8d8778'), mk(0.98 * s, 0.34, z, 0.34, 0.28, 0.34, '#d8d2c0')]);
+        for (let z = -1.26; z <= 1.26; z += 0.42)
+          group([mk(0.98 * s, 0.24, z, 0.20, 0.16, 0.42, '#b0aa99'), mk(0.98 * s, 0.13, z, 0.20, 0.12, 0.42, '#9c9686')]);
         // 排水沟暗砖
         for (let z = -1.30; z <= 1.30; z += 0.24)
-          P(0.82 * s, -0.02, z, 0.30, 0.10, 0.80, '#4a4a44');
+          group([mk(0.82 * s, -0.02, z, 0.30, 0.10, 0.80, '#4a4a44')]);
       }
       // 里程碑 + 铁杆路牌
-      P(-0.88, 0.14, 0.95, 0.65, 1.9, 0.55, '#e8e2d2');
-      P(-0.88, 0.28, 0.95, 0.70, 0.28, 0.60, '#9aa0a6');
-      P(1.05, 0.36, -1.05, 0.22, 4.6, 0.22, '#8d9499');
-      P(1.05, 0.58, -1.05, 2.6, 1.1, 0.22, '#4f8fb0');
-      P(1.05, 0.58, -1.05, 1.8, 0.16, 0.26, '#e8e2d2');
+      group([mk(-0.88, 0.14, 0.95, 0.65, 1.9, 0.55, '#e8e2d2'), mk(-0.88, 0.28, 0.95, 0.70, 0.28, 0.60, '#9aa0a6')]);
+      group([mk(1.05, 0.36, -1.05, 0.22, 4.6, 0.22, '#8d9499'), mk(1.05, 0.58, -1.05, 2.6, 1.1, 0.22, '#4f8fb0'),
+             mk(1.05, 0.58, -1.05, 1.8, 0.16, 0.26, '#e8e2d2')]);
       // 路边草丛、灌木、野花、落叶
       for (let k = 0; k < 70; k++) {
         const x = (rnd() < 0.5 ? -1 : 1) * (1.08 + rnd() * 0.55), z = (rnd() - 0.5) * 2.7;
         const t = rnd();
-        if (t < 0.55) P(x, 0.06, z, 0.46, 0.9 + rnd() * 0.9, 0.46, rnd() < 0.5 ? '#6d9350' : '#557b43');
-        else if (t < 0.80) { P(x, 0.05, z, 0.85, 0.9, 0.85, '#41653a');
-                             P(x, 0.14, z, 0.55, 0.7, 0.55, '#6b8e4d'); }
-        else P(x, 0.03, z, 0.30, 0.24, 0.30, rnd() < 0.5 ? '#d6b455' : '#d46b45');
+        if (t < 0.55) group([mk(x, 0.06, z, 0.46, 0.9 + rnd() * 0.9, 0.46, rnd() < 0.5 ? '#6d9350' : '#557b43')]);
+        else if (t < 0.80) { const c1 = rnd() < 0.5; group([mk(x, 0.05, z, 0.85, 0.9, 0.85, '#41653a'), mk(x, 0.14, z, 0.55, 0.7, 0.55, '#6b8e4d')]); }
+        else group([mk(x, 0.03, z, 0.30, 0.24, 0.30, rnd() < 0.5 ? '#d6b455' : '#d46b45')]);
       }
       for (let k = 0; k < 26; k++) {
         const x = (rnd() < 0.5 ? -1 : 1) * (0.75 + rnd() * 0.75), z = (rnd() - 0.5) * 2.7;
-        P(x, 0.008, z, 0.34, 0.12, 0.30, rnd() < 0.5 ? '#c98a3f' : '#a9703a', rnd() * 6.28);
+        group([mk(x, 0.008, z, 0.34, 0.12, 0.30, rnd() < 0.5 ? '#c98a3f' : '#a9703a', rnd() * 6.28)]);
       }
     } else {
       // 山路：碎石、落叶、野花、残雪、树桩、石堆、草丛分层
       for (let k = 0; k < 150; k++) {
         const x = (rnd() - 0.5) * 2.9, z = (rnd() - 0.5) * 2.9, t = rnd();
         if (Math.abs(x) < 0.20 && t < 0.55) continue;
-        if (t < 0.30) P(x, 0.005, z, 0.5, 0.32, 0.5, '#9a927e', rnd() * 6.28);
-        else if (t < 0.42) P(x, 0.005, z, 0.30, 0.12, 0.30, rnd() < 0.5 ? '#c98a3f' : '#a9703a', rnd() * 6.28);
-        else if (t < 0.52) P(x, 0.008, z, 0.42, 0.20, 0.42, '#d9ddd2');
-        else if (t < 0.60) P(x, 0.03, z, 0.28, 0.26, 0.28, rnd() < 0.5 ? '#d6b455' : '#d46b45');
-        else if (t < 0.85) P(x, 0.07, z, 0.44, 1.0 + rnd() * 1.1, 0.44, rnd() < 0.5 ? '#6d9350' : '#4f7440');
-        else { P(x, 0.05, z, 0.85, 0.8, 0.85, '#41653a'); P(x, 0.14, z, 0.55, 0.6, 0.55, '#6b8e4d'); }
+        if (t < 0.30) group([mk(x, 0.005, z, 0.5, 0.32, 0.5, '#9a927e', rnd() * 6.28)]);
+        else if (t < 0.42) group([mk(x, 0.005, z, 0.30, 0.12, 0.30, rnd() < 0.5 ? '#c98a3f' : '#a9703a', rnd() * 6.28)]);
+        else if (t < 0.52) group([mk(x, 0.008, z, 0.42, 0.20, 0.42, '#d9ddd2')]);
+        else if (t < 0.60) group([mk(x, 0.03, z, 0.28, 0.26, 0.28, rnd() < 0.5 ? '#d6b455' : '#d46b45')]);
+        else if (t < 0.85) group([mk(x, 0.07, z, 0.44, 1.0 + rnd() * 1.1, 0.44, rnd() < 0.5 ? '#6d9350' : '#4f7440')]);
+        else group([mk(x, 0.05, z, 0.85, 0.8, 0.85, '#41653a'), mk(x, 0.14, z, 0.55, 0.6, 0.55, '#6b8e4d')]);
       }
       // 树桩（带年轮面）
-      for (const [sx0, sz0] of [[-1.05, 0.85], [1.15, -0.95]]) {
-        P(sx0, 0.10, sz0, 0.95, 1.4, 0.95, '#6b5036');
-        P(sx0, 0.19, sz0, 0.70, 0.16, 0.70, '#9a7a52');
-      }
+      for (const [sx0, sz0] of [[-1.05, 0.85], [1.15, -0.95]])
+        group([mk(sx0, 0.10, sz0, 0.95, 1.4, 0.95, '#6b5036'), mk(sx0, 0.19, sz0, 0.70, 0.16, 0.70, '#9a7a52')]);
       // 石堆（三层小方块）
       for (const [sx0, sz0] of [[-0.80, -0.55], [1.25, 1.10]]) {
-        for (let l = 0; l < 3; l++) P(sx0 + (rnd() - 0.5) * 0.05, 0.05 + l * 0.10, sz0,
-          1.1 - l * 0.25, 0.75, 1.0 - l * 0.20, l === 2 ? '#b3b0a2' : '#8e8b7c');
+        const ps = [];
+        for (let l = 0; l < 3; l++) ps.push(mk(sx0 + (rnd() - 0.5) * 0.05, 0.05 + l * 0.10, sz0,
+          1.1 - l * 0.25, 0.75, 1.0 - l * 0.20, l === 2 ? '#b3b0a2' : '#8e8b7c'));
+        group(ps);
       }
       // 路标木桩 + 红布条 + 木质指示牌
-      P(0.55, 0.24, -0.7, 0.42, 3.2, 0.42, '#6f5338');
-      P(0.55, 0.46, -0.7, 1.1, 0.72, 0.32, '#d8493a');
-      P(-0.62, 0.30, -1.15, 0.35, 4.0, 0.35, '#6f5338');
-      for (let l = 0; l < 2; l++) P(-0.62 + 0.22, 0.46 - l * 0.14, -1.15, 1.9, 0.55, 0.22, l ? '#8a6a45' : '#9c7c52');
-      // 像素小树：四层树冠 + 树干明暗块
+      group([mk(0.55, 0.24, -0.7, 0.42, 3.2, 0.42, '#6f5338'), mk(0.55, 0.46, -0.7, 1.1, 0.72, 0.32, '#d8493a')]);
+      group([mk(-0.62, 0.30, -1.15, 0.35, 4.0, 0.35, '#6f5338'),
+             mk(-0.40, 0.46, -1.15, 1.9, 0.55, 0.22, '#9c7c52'), mk(-0.40, 0.32, -1.15, 1.9, 0.55, 0.22, '#8a6a45')]);
+      // 像素小树：树干明暗块 + 四层树冠
       for (const [tx, tz, sc] of [[-1.5, -1.4, 1], [1.65, 0.9, 0.85], [-1.8, 1.5, 0.7], [-0.9, -1.7, 0.62], [1.9, -1.5, 0.55]]) {
-        P(tx, 0.24 * sc, tz, 0.6 * sc, 3.2 * sc, 0.6 * sc, '#5a4330');
-        P(tx, 0.42 * sc, tz, 0.35 * sc, 0.5 * sc, 0.35 * sc, '#6d5338');
-        for (let l = 0; l < 4; l++) P(tx, (0.48 + l * 0.17) * sc, tz,
+        const ps = [mk(tx, 0.24 * sc, tz, 0.6 * sc, 3.2 * sc, 0.6 * sc, '#5a4330'),
+                    mk(tx, 0.42 * sc, tz, 0.35 * sc, 0.5 * sc, 0.35 * sc, '#6d5338')];
+        for (let l = 0; l < 4; l++) ps.push(mk(tx, (0.48 + l * 0.17) * sc, tz,
           (3.6 - l * 0.75) * sc, 1.25 * sc, (3.6 - l * 0.75) * sc,
-          ['#2f5637', '#375f3d', '#47734a', '#54845a'][l]);
+          ['#2f5637', '#375f3d', '#47734a', '#54845a'][l]));
+        group(ps);
       }
     }
-    return list;
+    return out;
   }
   // 远处的像素山影：两层更细的方块山，两种路面共用
   const hills = [];
@@ -1488,14 +1612,40 @@ function makeNearScenery() {
     const levels = Math.round(h * (layer ? 5 : 7));
     for (let l = 0; l < levels; l++) hills.push({
       x: i * 0.22, y: 0.02 + l * 0.12, z: -1.62 - layer * 0.12,
+      sx: 1, sy: 1, sz: 1, ry: 0, lift: NEAR_TILE_LIFT,
       c: l > h * 3.6 ? (layer ? '#5a7560' : '#4d6a4b') : (layer ? '#47604f' : '#3a5740') });
   }
   nearRoad = new THREE.Group(); nearTrail = new THREE.Group();
-  nearRoad.add(meshOf(ground('road')), meshOf(props('road'), true), meshOf(hills));
-  nearTrail.add(meshOf(ground('trail')), meshOf(props('trail'), true), meshOf(hills));
   nearScenery.add(nearRoad, nearTrail);
+  nearKinds = {
+    road: [pack(ground('road'), false, nearRoad), pack(props('road'), true, nearRoad), pack(hills, false, nearRoad)],
+    trail: [pack(ground('trail'), false, nearTrail), pack(props('trail'), true, nearTrail), pack(hills, false, nearTrail)]
+  };
   nearRoad.visible = false; nearTrail.visible = true;
   nearScenery.visible = false;
+}
+// 每帧按真实高程把近景地砖和小物件重新贴地（只更新当前这一种路面），不再被山体盖住或浮空
+function updateNearScenery(px, py, pz, dir) {
+  if (!nearScenery || !nearActive) return;
+  const a = Math.atan2(dir.x, dir.z);
+  nearScenery.position.set(px, py, pz);
+  nearScenery.rotation.y = a;
+  const ca = Math.cos(a), sa = Math.sin(a);
+  for (const m of nearActive) {
+    const it = m.items, im = m.im;
+    for (let i = 0; i < it.length; i++) {
+      const o = it[i];
+      const wx = px + o.x * ca + o.z * sa;
+      const wz = pz - o.x * sa + o.z * ca;
+      const dy = hAt(wx, wz) - py;
+      nearDummy.position.set(o.x, o.y + dy + o.lift, o.z);
+      nearDummy.rotation.set(0, o.ry || 0, 0);
+      nearDummy.scale.set(o.sx || 1, o.sy || 1, o.sz || 1);
+      nearDummy.updateMatrix();
+      im.setMatrixAt(i, nearDummy.matrix);
+    }
+    im.instanceMatrix.needsUpdate = true;
+  }
 }
 
 // ---------- 照片锚点 ----------
@@ -1607,22 +1757,36 @@ function collectPlaces(useRealNames) {
   let hi = 0, north = 0;
   raw.forEach((p, i) => { if (p.ele > raw[hi].ele) hi = i; if (g[i].lat > g[north].lat) north = i; });
   // 换成别的 GPX：只给通用位置名，绝不沿用庙前山一带的真实地名
-  if (!useRealNames) return [
-    { id: 'start', name: '登山起点', cat: `路线点位 · ${hm(raw[0].t)}`, trackKey: true,
-      short: `海拔 ${Math.round(raw[0].ele)}m`, lat: g[0].lat, lon: g[0].lon, scene: true, dx: -34, dy: -34,
-      sub: '本条 GPX 的起走位置。换路线后真实地名需按坐标重新核实再标。' },
-    { id: 'high', name: '全程最高点', cat: `路线点位 · ${hm(raw[hi].t)}`, trackKey: true, peak: true,
-      short: `实测海拔 ${Math.round(raw[hi].ele)}m`, lat: g[hi].lat, lon: g[hi].lon,
+  if (!useRealNames) {
+    const p0 = raw[0], p1 = raw[raw.length - 1];
+    const gap = Math.hypot((p1.lat - p0.lat) * 111320,
+      (p1.lon - p0.lon) * 111320 * Math.cos(p0.lat * Math.PI / 180));
+    // 环线首尾几乎重合（< 400m）就合并成一块「起终点」牌，不叠两块打架
+    const merged = gap < 400;
+    const out = [];
+    if (merged) {
+      out.push({ id: 'gate', name: '登山起终点', cat: `起终点 · ${hm(p0.t)} / ${hm(p1.t)}`, trackKey: true,
+        short: `海拔 ${Math.round(p0.ele)} m · 首尾相距 ${Math.round(gap)} m`, lat: g[0].lat, lon: g[0].lon,
+        scene: true, dx: -34, dy: -34,
+        sub: '本条 GPX 的起走与收尾位置，首尾相距很近，按同一地点标注。' });
+    } else {
+      out.push({ id: 'start', name: '登山起点', cat: `路线点位 · ${hm(p0.t)}`, trackKey: true,
+        short: `海拔 ${Math.round(p0.ele)} m`, lat: g[0].lat, lon: g[0].lon, scene: true, dx: -34, dy: -34,
+        sub: '本条 GPX 的起走位置。换路线后真实地名需按坐标重新核实再标。' });
+      out.push({ id: 'end', name: '登山终点', cat: `路线点位 · ${hm(p1.t)}`, trackKey: true,
+        short: `海拔 ${Math.round(p1.ele)} m`, lat: g[g.length-1].lat, lon: g[g.length-1].lon,
+        scene: true, dx: 34, dy: 36,
+        sub: '本条 GPX 的收尾位置。' });
+    }
+    out.push({ id: 'high', name: '全程最高点', cat: `路线点位 · ${hm(raw[hi].t)}`, trackKey: true, peak: true,
+      short: `实测 ${Math.round(raw[hi].ele)} m`, lat: g[hi].lat, lon: g[hi].lon,
       scene: true, dx: 0, dy: -16,
-      sub: '本条 GPX 记录的海拔最高处。真实地名需另按轨迹坐标核实后再标注。' },
-    { id: 'north', name: '山脊折返点', cat: `路线点位 · ${hm(raw[north].t)}`, trackKey: true,
-      short: `海拔 ${Math.round(raw[north].ele)}m`, lat: g[north].lat, lon: g[north].lon, scene: true, dx: 0, dy: 0,
-      sub: '轨迹最北端，沿山脊绕行后由此折返。' },
-    { id: 'end', name: '登山终点', cat: `路线点位 · ${hm(raw[raw.length-1].t)}`, trackKey: true,
-      short: `海拔 ${Math.round(raw[raw.length-1].ele)}m`, lat: g[g.length-1].lat, lon: g[g.length-1].lon,
-      scene: true, dx: 34, dy: 36,
-      sub: '本条 GPX 的收尾位置。' }
-  ];
+      sub: '本条 GPX 记录的海拔最高处。真实地名需另按轨迹坐标核实后再标注。' });
+    out.push({ id: 'north', name: '山脊折返点', cat: `路线点位 · ${hm(raw[north].t)}`, trackKey: true,
+      short: `海拔 ${Math.round(raw[north].ele)} m`, lat: g[north].lat, lon: g[north].lon, scene: true, dx: 0, dy: 0,
+      sub: '轨迹最北端，沿山脊绕行后由此折返。' });
+    return out;
+  }
   // 本次路线：只标真正走到的三个地点名称（起终点相距约 137m，合并为同一地点）
   return [
     { id: 'gate', name: '庙前山东侧登山口', cat: '起 · 终点', trackKey: true,
@@ -1691,16 +1855,35 @@ function showWaterTip(w, x, y) {
 }
 function updatePlaceLabels() {
   const show = state.view !== 'real' && state.view !== 'follow';
-  for (const it of placeItems.concat(waterLabels)) {
-    if (!show) { it.el.style.display = 'none'; continue; }
+  const all = placeItems.concat(waterLabels);
+  if (!show) { for (const it of all) it.el.style.display = 'none'; return; }
+  const cand = [];
+  for (const it of all) {
     const v = it.v.clone().project(camera);
+    if (v.z > 1) { it.el.style.display = 'none'; continue; }
     const x = (v.x * 0.5 + 0.5) * VW + it.dx, y = (-v.y * 0.5 + 0.5) * VH + it.dy;
-    if (v.z > 1 || x < 70 || x > VW - 70 || y < 70 || y > VH - 130) {
-      it.el.style.display = 'none';
-    } else {
-      it.el.style.display = 'block';
-      it.el.style.left = x + 'px'; it.el.style.top = y + 'px';
+    if (x < 0 || x > VW || y < 0 || y > VH) { it.el.style.display = 'none'; continue; }
+    it.el.style.display = 'block';
+    if (!it.w) { it.w = it.el.offsetWidth || 120; it.h = it.el.offsetHeight || 44; }
+    cand.push({ it, x, y });
+  }
+  // 牌子之间做一次简单避让：靠上的先占位，后来者压到就往上让；让出画面就藏起来，不叠成一团也不被裁
+  cand.sort((a, b) => a.y - b.y);
+  const placed = [];
+  for (const c of cand) {
+    const w = c.it.w, h = c.it.h;
+    const x = Math.min(VW - w / 2 - 10, Math.max(w / 2 + 10, c.x));
+    let y = c.y;
+    for (let g = 0; g < 6; g++) {
+      const hit = placed.find(p => Math.abs(x - p.x) < (w + p.w) / 2 + 6
+        && y > p.y - p.h - 6 && y - h < p.y + 6);
+      if (!hit) break;
+      y = hit.y - hit.h - 7;
     }
+    if (y - h < 46 || y > VH - 110) { c.it.el.style.display = 'none'; continue; }
+    placed.push({ x, y, w, h });
+    c.it.el.style.left = x + 'px';
+    c.it.el.style.top = y + 'px';
   }
 }
 function showPlaceTip(p, x, y) {
@@ -2001,6 +2184,13 @@ function applyWeatherAt(w) {
 function renderWeatherHUD(w, lens) {
   const hour = progressHour(), hh = Math.floor(hour), mm = Math.round((hour - hh) * 60);
   const time = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  // 没有该日期的真实气象记录时就明说，不拿别的月份快照冒充当天实况
+  if (WEATHER && WEATHER.source === 'snapshot') {
+    document.getElementById('wpBody').innerHTML =
+      `<div class="wp-main"><span class="wp-temp">—</span><span class="wp-text">无当日气象记录</span><span class="wp-hour">${time}</span></div>
+       <div class="wp-warn">该日期没有可用的逐小时气象数据，路线与地形不受影响。</div>`;
+    return;
+  }
   const desc = Weather.codeText(w.code), dir = Weather.dirText(w.dir);
   let warn = '';
   if (w.gust >= 40) warn += `阵风 ${w.gust.toFixed(0)} km/h，山脊顶风段注意防风；`;
@@ -2029,7 +2219,7 @@ async function initWeather() {
   document.getElementById('wpSource').textContent = '读取中';
   WEATHER = await Weather.load(mid.lat, mid.lon, ele, weatherDate);
   document.getElementById('wpSource').textContent =
-    WEATHER.source === 'live' ? '实时数据' : (WEATHER.source === 'prefetched' ? '当天实况' : '离线快照');
+    WEATHER.source === 'live' ? '实时' : (WEATHER.source === 'prefetched' ? '当天实况' : '无当日记录');
   weatherKey = ''; weatherHudKey = '';
   syncWeather(true);
   // 页面一直开着时每 10 分钟静默刷一次实时天气，数据没变就不动画面
@@ -2041,7 +2231,7 @@ async function initWeather() {
     if (nw.source === 'live' && (WEATHER.source !== 'live'
         || JSON.stringify(nw.hours) !== JSON.stringify(WEATHER.hours))) {
       WEATHER = nw;
-      document.getElementById('wpSource').textContent = '实时数据';
+      document.getElementById('wpSource').textContent = '实时';
       syncWeather(true);
     }
   }, 600000);
@@ -2093,7 +2283,8 @@ function updateWeatherParticles(dt) {
 }
 
 // ---------- 状态与交互 ----------
-const state = { view: 'overview', playing: true, progress: 0, ring: null, photos: [], t: 0 };
+const state = { view: 'overview', playing: true, progress: 0, ring: null, photos: [], t: 0,
+  rec: false, recCam: 'orbit', recPure: false, holdT: 0, orbit: 0.42, followZoom: 1 };
 function fmtDur(sec) {
   const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = Math.floor(sec % 60);
   return h > 0 ? `${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}` : `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
@@ -2106,8 +2297,12 @@ function updateStatsUI() {
   if (mMax) mMax.innerHTML = `${Math.round(DATA.maxEle)}<small>m</small>`;
   const sub = document.getElementById('mapSub');
   if (sub) {
+    // 副标题不再重复下方指标条的距离/用时/爬升，改说季节和海拔区间
     const d = (typeof DEFAULT_WEATHER !== 'undefined' && DEFAULT_WEATHER.date) ? DEFAULT_WEATHER.date + ' · ' : '';
-    sub.textContent = `${d}${(DATA.total/1000).toFixed(1)} km · ${fmtDur(DATA.duration)} · 累计爬升 ${Math.round(DATA.up)} m`;
+    const mo = parseInt(d.slice(5, 7), 10) || 0;
+    const season = !mo ? '' : (mo >= 3 && mo <= 5 ? '春季' : (mo >= 6 && mo <= 8 ? '夏季' : (mo >= 9 && mo <= 11 ? '秋季' : '冬季')));
+    const lo = Math.round(DATA.minEle), hi = Math.round(DATA.maxEle);
+    sub.textContent = `${d}${[season, `海拔 ${lo}–${hi} m`].filter(Boolean).join(' · ')}`;
   }
   const strip = document.getElementById('paceStrip');
   if (strip) {
@@ -2127,7 +2322,7 @@ function updateStatsUI() {
     `<div class="band-row${i === 2 ? ' hi' : ''}"><span class="band-dot" style="background:${DATA.bandColors[i]}"></span><span class="band-name">${nm}</span><span class="band-val">${fmtDur(DATA.bandTime[i])}</span></div>`).join('');
   const sr = document.getElementById('stopRows');
   sr.innerHTML = DATA.stops.slice(0, 3).map((s, i) =>
-    `<div class="stop-row" data-i="${i}"><span>停留 ${i+1} · ${Math.round(DATA.dist[s.idx]/1000*100)/100}km 处</span><b>${fmtDur(s.dur)}</b></div>`).join('');
+    `<div class="stop-row" data-i="${i}"><span>歇 ${i+1} · ${(DATA.dist[s.idx]/1000).toFixed(2)} km 处</span><b>${fmtDur(s.dur)}</b></div>`).join('');
   sr.querySelectorAll('.stop-row').forEach(el => el.onclick = () => {
     const s = DATA.stops[+el.dataset.i];
     state.progress = s.idx / (DATA.raw.length - 1);
@@ -2193,6 +2388,7 @@ function setTrack(raw, title, useRealNames) {
   makeNearScenery(); makeWeatherLayers();
   state.photos = photoData.map((p, i) => ({ ...p, url: makeDemoPhotoURL(i), progress: [0.02, 0.28, 0.50, 0.97][i] }));
   buildPhotoMarkers(); renderGallery(); updateStatsUI();
+  if (state.rec) { updateRecHead(); buildRecProfile(); updateRecHud(true); }
   buildPlaceSystem(!!useRealNames); hidePlaceTip();
   if (title) document.getElementById('mapTitle').textContent = title;
   document.getElementById('loading').classList.add('done');
@@ -2205,28 +2401,37 @@ function loadDefaultTrack() {
   const raw = DEFAULT_TRACK.map(a => ({ lat: a[0], lon: a[1], ele: a[2], t: a[3] }));
   setTrack(raw, DEFAULT_TITLE, DEFAULT_REALNAMES);
 }
-// 跟随相机的目标位：镜头退开、低于地形就抬起来、视线被山坡挡住再抬高
-// animate() 与拖时间轴都走这一套，避免跳进度时镜头瞬间贴脸穿模
-function followCamTarget(px, py, pz, dir, out, lookOut) {
-  const side = new THREE.Vector3(-dir.z, 0, dir.x);
-  out.set(px + dir.x * 2.30 + side.x * 3.10, py + 2.35, pz + dir.z * 2.30 + side.z * 3.10);
-  out.y = Math.max(out.y, hAt(out.x, out.z) + 1.35);
-  lookOut.set(px - dir.x * 0.35, py + 0.45, pz - dir.z * 0.35);
-  for (const t of [0.35, 0.65]) {
-    const mx = out.x + (lookOut.x - out.x) * t, mz = out.z + (lookOut.z - out.z) * t;
-    const eyeY = out.y + (lookOut.y - out.y) * t;
-    const need = hAt(mx, mz) + 0.35;
-    if (need > eyeY) out.y += (need - eyeY) * (1 - 0.5 * t);
-  }
+// ---------- 跟拍机位：固定朝向，只平移不转身 ----------
+// 方位角、俯角全程写死；相机位置与注视点都等于「平滑后的人物位置 + 固定偏移」，
+// 视角方向恒定，画面只跟着人横移／平移，拐弯不甩镜、上下坡不颠镜，录屏不眼晕
+const FOLLOW_DIST = 6.4, FOLLOW_LOOK_UP = 0.28;
+// 默认角度与平时一致；右键拖动时只改这两个数，松手后重新锁死，镜头依旧不晃
+let followAz = 0.62, followEl = 0.40, followAzWant = followAz, followElWant = followEl;
+const followDirUnit = new THREE.Vector3();
+function updateFollowDir() {
+  followDirUnit.set(Math.sin(followAz) * Math.cos(followEl), Math.sin(followEl), Math.cos(followAz) * Math.cos(followEl));
+}
+updateFollowDir();
+let followCenter = new THREE.Vector3(), followReady = false, followDist = FOLLOW_DIST;
+// 求平滑中心：相机固定偏在人的一侧；那侧山坡挡镜头时抬高「中心」而不是单独抬相机，
+// 这样相机与注视点始终同增同减，朝向一点不变
+function followCenterAt(px, py, pz, out, d) {
+  d = d || FOLLOW_DIST;
+  const cx = px + followDirUnit.x * d, cz = pz + followDirUnit.z * d;
+  const need = hAt(cx, cz) + 1.25 - followDirUnit.y * d;
+  out.set(px, Math.max(py + FOLLOW_LOOK_UP, need), pz);
+}
+function applyFollowCamera(outPos, outLook) {
+  outLook.copy(followCenter);
+  outPos.copy(followCenter).addScaledVector(followDirUnit, followDist);
 }
 function snapFollowCamera() {
   if (state.view !== 'follow' || path2D.length < 2) return;
   const i = Math.min(path2D.length - 1, Math.round(state.progress * (path2D.length - 1)));
-  const a2 = path2D[Math.max(0, i - 6)], b2 = path2D[Math.min(path2D.length - 1, i + 6)];
-  const dir = new THREE.Vector3(b2.x - a2.x, 0, b2.z - a2.z);
-  if (dir.lengthSq() < 1e-8) dir.set(0, 0, 1); else dir.normalize();
   const p = path2D[i];
-  followCamTarget(p.x, hAt(p.x, p.z), p.z, dir, camPos, camLook);
+  followCenterAt(p.x, hAt(p.x, p.z), p.z, followCenter, followDist);
+  followReady = true;
+  applyFollowCamera(camPos, camLook);
   camera.position.copy(camPos); camera.lookAt(camLook);
 }
 function setView(v) {
@@ -2234,6 +2439,7 @@ function setView(v) {
   document.querySelectorAll('.view-btn').forEach(b => b.classList.toggle('active', b.dataset.view === v));
   const app = document.getElementById('app');
   app.classList.toggle('real-on', v === 'real');
+  app.classList.toggle('follow-on', v === 'follow');
   document.getElementById('placeLabels').style.display = (v === 'real') ? 'none' : '';
   const fail = document.getElementById('realmap-fail');
   if (fail) fail.style.display = (v === 'real') ? 'block' : 'none';
@@ -2295,14 +2501,14 @@ function setView(v) {
 const portraitCam = new THREE.PerspectiveCamera(32, 220 / 260, 0.35, 100);
 const PORTRAIT = { w: 220, h: 260, right: 22, bottom: 250 };
 function renderPortrait(px, py, pz, dir) {
-  if (state.view !== 'follow' || !avatarGroup) return;
+  if (state.view !== 'follow' || !avatarGroup || state.rec) return;
   const { w, h, right, bottom } = PORTRAIT;
   const x = VW - right - w, y = bottom;
-  const side = new THREE.Vector3(-dir.z, 0, dir.x);
-  portraitCam.position.set(px + dir.x * 2.25 + side.x * 2.20, py + 1.32, pz + dir.z * 2.25 + side.z * 2.20);
-  // 镜头别低于脚下的地形，避免从山坡内部往外看
-  portraitCam.position.y = Math.max(portraitCam.position.y, hAt(portraitCam.position.x, portraitCam.position.z) + 0.8);
-  portraitCam.lookAt(px - dir.x * 0.38, py + 0.34, pz - dir.z * 0.38);
+  // 特写窗同样用固定朝向：只跟着人平移，不随行进方向摆来摆去
+  const pc = new THREE.Vector3(px, py + 0.34, pz), pd = 3.5;
+  // 特写窗只画小人、地形是藏起来的，不用做「别钻进山」的抬高，否则人会被顶到画面下沿
+  portraitCam.position.copy(pc).addScaledVector(followDirUnit, pd);
+  portraitCam.lookAt(pc);
   portraitCam.aspect = w / h; portraitCam.updateProjectionMatrix();
   const hidden = [];
   for (const c of world.children) if (c !== avatarGroup && c !== nearScenery && c.visible) { c.visible = false; hidden.push(c); }
@@ -2326,8 +2532,16 @@ function animate() {
   const dt = Math.min(0.05, clock.getDelta());
   state.t += dt;
   if (state.playing) {
-    state.progress += dt / 24;
-    if (state.progress > 1) state.progress = 0;
+    if (state.rec) {
+      // 素材模式：走完整条线停 1.6 秒再回到起点，一段就能录完一整条
+      if (state.progress >= 1) {
+        state.holdT += dt;
+        if (state.holdT > 1.6) { state.progress = 0; state.holdT = 0; }
+      } else state.progress = Math.min(1, state.progress + dt / 28);
+    } else {
+      state.progress += dt / 24;
+      if (state.progress > 1) state.progress = 0;
+    }
   }
   const N = path2D.length;
   const f = state.progress * (N - 1), i = Math.floor(f), frac = f - i;
@@ -2348,7 +2562,7 @@ function animate() {
     (hAt(px + dir.x * 0.6, pz + dir.z * 0.6) - hAt(px - dir.x * 0.6, pz - dir.z * 0.6)) / 1.2));
   if (avatarGroup) {
     avatarGroup.scale.setScalar(0.78);
-    avatarGroup.position.set(px, py + 0.04, pz);
+    avatarGroup.position.set(px, py + (state.view === 'follow' ? 0.02 : 0.05), pz);
     const targetAng = Math.atan2(dir.x, dir.z);
     if (avatarFacing === null) avatarFacing = targetAng;
     else {
@@ -2370,9 +2584,14 @@ function animate() {
     u.armL.rotation.x = -sw * 0.26;
     u.armR.rotation.x = sw * 0.38;
     u.mist.visible = !moving && !state.playing;
+    // 一家四口各自踩在自己脚下的真实地形上：横坡上也不会半边身子埋进山体里
+    const fca = Math.cos(avatarFacing), fsa = Math.sin(avatarFacing);
     for (const f of u.family) {
       const p = walkPhase + f.phaseOff;
       const s = Math.sin(p) * walkAmp;
+      const fwx = px + (f.lx * fca + f.lz * fsa) * 0.78, fwz = pz + (-f.lx * fsa + f.lz * fca) * 0.78;
+      const wantY = (hAt(fwx, fwz) - py) / 0.78;
+      f.root.position.y += (wantY - f.root.position.y) * (1 - Math.exp(-dt * 7));
       f.body.position.y = Math.abs(Math.sin(p)) * 0.044 * walkAmp;
       f.body.rotation.x = 0.045 * walkAmp + grade * 0.18;
       f.body.rotation.z = s * 0.035;
@@ -2383,16 +2602,15 @@ function animate() {
     }
   }
   if (nearScenery) {
-    nearScenery.visible = state.view === 'follow';
-    nearScenery.position.set(px, py, pz);
-    nearScenery.rotation.y = Math.atan2(dir.x, dir.z);
-    // 前后各取 1.15 个单位的真实地形高差，把整片地砖压到坡面上
-    const d = 1.15;
-    const slope = (hAt(px + dir.x * d, pz + dir.z * d) - hAt(px - dir.x * d, pz - dir.z * d)) / (2 * d);
-    nearScenery.rotation.x = -Math.asin(Math.max(-0.55, Math.min(0.55, slope)));
-    const onRoad = DATA.surface[i] === 1;
-    nearRoad.visible = onRoad; nearTrail.visible = !onRoad;
+    const showNear = false;
+    nearScenery.visible = false;
   }
+  // 近景小人视图：只留地形 + 路线带 + 小人。全图路面带、沿线路标（里程碑/红布条/碎石/石堆）和照片圆点都收起，
+  // 这些是给全图视角看的，凑到小人脚边只会和身体、和路线互相穿插
+  const nearOn = state.view === 'follow';
+  if (surfaceGroup) surfaceGroup.visible = !nearOn;
+  if (photoGroup) photoGroup.visible = !nearOn;
+  if (routeGroup) for (const c of routeGroup.children) if (c.userData.nearHide) c.visible = !nearOn;
   if (state.ring) {
     state.ring.position.set(px, py + 0.13, pz);
     const s = 1 + 0.22 * Math.sin(state.t * 3);
@@ -2406,12 +2624,37 @@ function animate() {
     m.halo.material.opacity = near ? 0.42 : 0.16;
     m.core.material.color.setHex(near ? 0xffe9a8 : 0xe0b665);
   });
+  // 右键拖动时角度平滑跟随，松手后 want 与当前值相等，朝向重新锁死
+  if (state.view === 'follow' &&
+      (Math.abs(followAzWant - followAz) > 1e-5 || Math.abs(followElWant - followEl) > 1e-5)) {
+    const ka = 1 - Math.exp(-dt * 12);
+    followAz += (followAzWant - followAz) * ka;
+    followEl += (followElWant - followEl) * ka;
+    updateFollowDir();
+  }
   if (state.view === 'follow' && avatarGroup) {
-    const behind = new THREE.Vector3(), look = new THREE.Vector3();
-    followCamTarget(px, py, pz, dir, behind, look);
-    camPos.lerp(behind, 1 - Math.exp(-dt * 3.2));
-    camLook.lerp(look, 1 - Math.exp(-dt * 4.0));
+    // 稳定跟拍：滚轮只沿固定机位轴推拉距离，人物位置低通过滤，镜头朝向始终不变
+    const dWant = FOLLOW_DIST * state.followZoom;
+    followDist += (dWant - followDist) * (1 - Math.exp(-dt * 6));
+    const want = new THREE.Vector3();
+    followCenterAt(px, py, pz, want, followDist);
+    if (!followReady) { followCenter.copy(want); followReady = true; }
+    else {
+      // 水平跟着人走，上下再慢一拍：起伏被抹平，画面更像稳定的横移镜头
+      const kx = 1 - Math.exp(-dt * 2.6), ky = 1 - Math.exp(-dt * 1.8);
+      followCenter.x += (want.x - followCenter.x) * kx;
+      followCenter.y += (want.y - followCenter.y) * ky;
+      followCenter.z += (want.z - followCenter.z) * kx;
+    }
+    applyFollowCamera(camPos, camLook);
     camera.position.copy(camPos); camera.lookAt(camLook);
+  } else if (state.rec && state.recCam === 'orbit') {
+    // 素材模式「环绕」：整块沙盘匀速转圈，山脊沟谷从各个角度看一遍
+    state.orbit += dt * 0.085;
+    const os = recCamScale();
+    camera.position.set(Math.sin(state.orbit) * 23.5 * os, 15.6 * os, Math.cos(state.orbit) * 23.5 * os);
+    camera.lookAt(0, -0.92, 0);
+    controls.target.set(0, -0.92, 0);
   } else {
     controls.update();
     // 全景/步速视图：再怎么滚轮放大，相机也不低于脚下地形
@@ -2430,7 +2673,7 @@ function animate() {
     for (const m of photoMarkers) { const d = Math.abs(m.progress - state.progress); if (d < bd) { bd = d; best = m; } }
     const capHtml = (best && bd < 0.06)
       ? `<h2>${best.photo.title}</h2><p>${best.photo.note}</p>`
-      : `<h2>沿着轨迹重走</h2><p>右下角特写能看清当天的穿着</p>`;
+      : `<h2>沿着轨迹重走</h2><p>右下角特写能看清当天的穿着 · 滚轮缩放镜头</p>`;
     if (capHtml !== ui.cap) { cap.innerHTML = capHtml; ui.cap = capHtml; }
     const stop = DATA.stops.find(s => i >= s.start && i <= s.end);
     const tag = stop ? '停留中' : '徒步中';
@@ -2455,12 +2698,160 @@ function animate() {
   if (ck !== ui.camKey) { updatePlaceLabels(); ui.camKey = ck; }
   updateWeatherParticles(dt);
   syncWeather(false);
+  if (state.rec) updateRecHud(false);
   renderer.render(scene, camera);
   renderPortrait(px, py, pz, dir);
 }
 
+// ---------- 素材模式：干净画面 + 爬升/下降剖面，直接录屏当视频素材 ----------
+let recProf = null, recPrevView = null;
+function updateRecHead() {
+  const t = document.getElementById('recTitle'), s = document.getElementById('recSub');
+  if (!t || !DATA) return;
+  t.textContent = document.getElementById('mapTitle').textContent;
+  const d = (typeof DEFAULT_WEATHER !== 'undefined' && DEFAULT_WEATHER.date) ? DEFAULT_WEATHER.date + ' · ' : '';
+  s.textContent = `${d}${(DATA.total / 1000).toFixed(2)} km · ${fmtDur(DATA.duration)} · 海拔 ${Math.round(DATA.minEle)}–${Math.round(DATA.maxEle)} m`;
+}
+function buildRecProfile() {
+  const svg = document.getElementById('recProfile');
+  if (!svg || !DATA) return;
+  const W = 1000, H = 150, padT = 14, padB = 8;
+  const n = DATA.raw.length;
+  const step = Math.max(1, Math.floor(n / 320));
+  const idxs = [];
+  for (let i = 0; i < n; i += step) idxs.push(i);
+  if (idxs[idxs.length - 1] !== n - 1) idxs.push(n - 1);
+  const lo = DATA.minEle, hi = DATA.maxEle, span = Math.max(1, hi - lo);
+  const xOf = i => DATA.dist[i] / Math.max(1, DATA.total) * W;
+  const yOf = e => padT + (1 - (e - lo) / span) * (H - padT - padB);
+  const pt = i => `${xOf(i).toFixed(1)},${yOf(DATA.raw[i].ele).toFixed(1)}`;
+  const line = 'M' + idxs.map(pt).join(' L');
+  const area = `M0,${H} L` + idxs.map(pt).join(' L') + ` L${W},${H} Z`;
+  const segs = { up: [], down: [], flat: [] };
+  let cls = null, cur = null;
+  for (let k = 1; k < idxs.length; k++) {
+    const a = idxs[k - 1], b = idxs[k];
+    const s = DATA.grade[b] || 0;
+    const c = s > 0.04 ? 'up' : (s < -0.04 ? 'down' : 'flat');
+    if (c !== cls) {
+      if (cur) segs[cls].push(cur);
+      cls = c; cur = `M${pt(a)}`;
+    }
+    cur += ` L${pt(b)}`;
+  }
+  if (cur) segs[cls].push(cur);
+  const segPaths = ['up', 'down', 'flat'].map(c =>
+    segs[c].map(dd => `<path class="rp-seg ${c}" d="${dd}"/>`).join('')).join('');
+  svg.innerHTML = `<defs><clipPath id="rpClip"><rect id="rpClipRect" x="0" y="0" width="0" height="${H}"/></clipPath></defs>`
+    + `<path class="rp-area" d="${area}"/>`
+    + `<path class="rp-base" d="${line}"/>`
+    + `<g clip-path="url(#rpClip)">${segPaths}</g>`
+    + `<line class="rp-cur" id="rpCur" x1="0" y1="0" x2="0" y2="${H}"/>`
+    + `<circle class="rp-dot" id="rpDot" cx="0" cy="0" r="4.5"/>`;
+  recProf = { W, H, xOf, yOf };
+  const ax = document.getElementById('recAxis');
+  if (ax) ax.textContent = `海拔 ${Math.round(lo)}–${Math.round(hi)} m · 全程 ${(DATA.total / 1000).toFixed(2)} km`;
+}
+function updateRecHud(force) {
+  if (!DATA || !recProf) return;
+  const n = DATA.raw.length;
+  const i = Math.max(0, Math.min(n - 1, Math.round(state.progress * (n - 1))));
+  if (!force && i === ui.recI) return;
+  ui.recI = i;
+  const up = document.getElementById('recUp'), dn = document.getElementById('recDown');
+  if (!up) return;
+  up.textContent = Math.round(DATA.gain[i]);
+  dn.textContent = Math.round(DATA.descent[i]);
+  document.getElementById('recEle').textContent = Math.round(DATA.raw[i].ele);
+  const sl = (DATA.grade[i] || 0) * 100;
+  const gEl = document.getElementById('recGrade');
+  gEl.textContent = Math.abs(sl) < 3 ? '平路' : (sl > 0 ? '+' : '') + Math.round(sl) + '%';
+  const gBox = gEl.parentElement;
+  gBox.classList.toggle('up', sl > 3); gBox.classList.toggle('down', sl < -3);
+  const x = recProf.xOf(i), y = recProf.yOf(DATA.raw[i].ele);
+  const clip = document.getElementById('rpClipRect');
+  if (clip) clip.setAttribute('width', x.toFixed(1));
+  const cur = document.getElementById('rpCur'), dot = document.getElementById('rpDot');
+  if (cur) { cur.setAttribute('x1', x.toFixed(1)); cur.setAttribute('x2', x.toFixed(1)); }
+  if (dot) { dot.setAttribute('cx', x.toFixed(1)); dot.setAttribute('cy', y.toFixed(1)); }
+}
+function setRecCam(mode) {
+  if (!state.rec) return;
+  if (mode) state.recCam = mode;
+  if (state.recCam === 'follow') { setView('follow'); controls.enabled = false; return; }
+  setView('overview');
+  controls.enabled = false;
+  if (state.recCam === 'orbit') {
+    const s = recCamScale();
+    camera.position.set(Math.sin(state.orbit) * 23.5 * s, 15.6 * s, Math.cos(state.orbit) * 23.5 * s);
+    controls.target.set(0, -0.92, 0);
+    camera.lookAt(0, -0.92, 0);
+  }
+  if (state.recCam === 'overview') {
+    const s = recCamScale();
+    camera.position.set(0, 19.6 * s, 25.2 * s);
+    controls.target.set(0, -0.92, 0);
+    camera.lookAt(0, -0.92, 0);
+  }
+}
+function setRec(on) {
+  const app = document.getElementById('app');
+  state.rec = !!on;
+  app.classList.toggle('rec', state.rec);
+  const btn = document.getElementById('recBtn');
+  if (btn) btn.classList.toggle('on', state.rec);
+  if (state.rec) {
+    recPrevView = state.view === 'real' ? 'overview' : state.view;
+    state.playing = true; state.holdT = 0; state.progress = 0;
+    document.getElementById('playBtn').textContent = '⏸';
+    state.recCam = 'orbit';
+    lastRouteKey = ''; rebuildRoute(); lastRouteKey = currentRouteKey();
+    if (state.view === 'follow') setView('overview');
+    controls.enabled = false;
+    const s = recCamScale();
+    state.orbit = 0.42;
+    camera.position.set(Math.sin(state.orbit) * 23.5 * s, 15.6 * s, Math.cos(state.orbit) * 23.5 * s);
+    controls.target.set(0, -0.92, 0);
+    camera.lookAt(0, -0.92, 0);
+    updateRecHead(); buildRecProfile(); updateRecHud(true);
+  } else {
+    app.classList.remove('pure');
+    state.recPure = false;
+    controls.enabled = true;
+    setView(recPrevView || 'overview');
+    const rk = currentRouteKey(); if (rk !== lastRouteKey) { rebuildRoute(); lastRouteKey = rk; }
+  }
+}
+
 // ---------- 事件绑定 ----------
+// 跟拍视图：右键拖动调视角（上下＝俯视程度，左右＝环绕方位），松手即锁定，
+// 不改人物跟随的平移逻辑，平时镜头仍然固定朝向、不甩不晃
+let rcDrag = null;
+renderer.domElement.addEventListener('contextmenu', e => { if (state.view === 'follow') e.preventDefault(); });
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (e.button !== 2 || state.view !== 'follow') return;
+  rcDrag = { x: e.clientX, y: e.clientY, az: followAzWant, el: followElWant };
+  e.preventDefault();
+  try { renderer.domElement.setPointerCapture(e.pointerId); } catch (err) { /* 抓不到也不影响拖拽 */ }
+});
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!rcDrag) return;
+  const dx = e.clientX - rcDrag.x, dy = e.clientY - rcDrag.y;
+  followAzWant = rcDrag.az - dx * 0.005;
+  // 往下拖＝更俯视（接近鸟瞰），往上拖＝更平视；留一点上下限，别翻到地平线以下
+  followElWant = Math.max(0.10, Math.min(1.20, rcDrag.el + dy * 0.004));
+});
+window.addEventListener('pointerup', e => { if (e.button === 2) rcDrag = null; });
+window.addEventListener('blur', () => { rcDrag = null; });
+// 跟拍视图下旋转/平移关掉了，滚轮单独接管：沿固定机位轴推拉，只缩放不转向
+renderer.domElement.addEventListener('wheel', e => {
+  if (state.view !== 'follow') return;
+  e.preventDefault();
+  const k = Math.exp(Math.max(-180, Math.min(180, e.deltaY)) * 0.0011);
+  state.followZoom = Math.max(0.55, Math.min(2.15, state.followZoom * k));
+}, { passive: false });
 document.querySelectorAll('.view-btn').forEach(b => b.onclick = () => setView(b.dataset.view));
+document.getElementById('recBtn').onclick = () => setRec(!state.rec);
 document.querySelectorAll('.ratio-btn').forEach(b => b.onclick = () => setRatio(b.dataset.ratio));
 // 腾讯地图官方矢量 / 卫星影像底图切换（只是底图类型，不改坐标与标注）
 document.querySelectorAll('#realmap-tools button').forEach(b => b.onclick = () => {
@@ -2595,6 +2986,27 @@ document.addEventListener('drop', e => {
   }
 });
 window.addEventListener('resize', () => applyLayout());
+window.addEventListener('keydown', e => {
+  const tag = (e.target && e.target.tagName) || '';
+  if (/INPUT|TEXTAREA|SELECT/.test(tag)) return;
+  const k = (e.key || '').toLowerCase();
+  if (k === 'r') { setRec(!state.rec); return; }
+  if (k === ' ' || k === 'spacebar') {
+    e.preventDefault();
+    state.playing = !state.playing;
+    document.getElementById('playBtn').textContent = state.playing ? '⏸' : '▶';
+    return;
+  }
+  if (!state.rec) return;
+  if (k === 'escape') setRec(false);
+  else if (k === '1') setRecCam('orbit');
+  else if (k === '2') setRecCam('follow');
+  else if (k === '3') setRecCam('overview');
+  else if (k === 'p') {
+    state.recPure = !state.recPure;
+    document.getElementById('app').classList.toggle('pure', state.recPure);
+  }
+});
 
 applyLayout();
 loadDefaultTrack();
@@ -2608,6 +3020,7 @@ window.__mini = { state, getData: () => DATA, setView, loadTrack, loadDefaultTra
   world: () => world, nearScenery: () => nearScenery,
   terrain: () => TERRAIN, hAt, demAtScene, streamCenterX,
   setRatio, ratio: () => RATIO, size: () => [VW, VH], setPanel, panelOpen,
+  setRec, setRecCam, rec: () => state.rec, buildRecProfile,
   realMap: () => realMap, realMapSetBase: kind => {
     if (!realMap) return false;
     try { realMap.setBaseMap(kind === 'satellite'

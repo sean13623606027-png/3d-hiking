@@ -15,3 +15,6 @@ mini3d_map.html
 .preview_url
 *.png
 *.mp4
+
+# 真实地表覆盖分类结果（运行时生成）
+default_landcover.js
